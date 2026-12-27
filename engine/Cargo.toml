@@ -1,0 +1,43 @@
+[package]
+name = "kosmicengine"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+default = ["player"]
+# The app only needs the library, and no GStreamer to build it.
+player = [
+    "dep:cosmic-client-toolkit",
+    "dep:gst",
+    "dep:gst-app",
+    "dep:gst-gl",
+    "dep:gst-gl-wayland",
+    "dep:gst-video",
+    "dep:image",
+    "dep:rustix",
+    "dep:sctk",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+]
+
+[[bin]]
+name = "kosmicengine"
+required-features = ["player"]
+
+[dependencies]
+anyhow = "1"
+cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols", optional = true }
+gst = { package = "gstreamer", version = "0.25", features = ["v1_24"], optional = true }
+gst-app = { package = "gstreamer-app", version = "0.25", features = ["v1_24"], optional = true }
+gst-gl = { package = "gstreamer-gl", version = "0.25", features = ["v1_24"], optional = true }
+gst-gl-wayland = { package = "gstreamer-gl-wayland", version = "0.25", features = ["v1_24"], optional = true }
+gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_24"], optional = true }
+cosmic-config = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["macro"] }
+rustix = { version = "1", features = ["event"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["gif"], optional = true }
+ron = "0.12"
+sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { version = "0.31", optional = true }

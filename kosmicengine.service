@@ -1,0 +1,18 @@
+[Unit]
+Description=Changes the wallpaper and its theme (Kosmic)
+PartOf=graphical-session.target
+After=graphical-session.target
+# Other desktops start this target too.
+ConditionEnvironment=XDG_CURRENT_DESKTOP=COSMIC
+# With 2 seconds in between, the usual limit of 5 starts in 10 seconds would never end it.
+StartLimitIntervalSec=60
+
+[Service]
+# Every video has new threads. With a memory pool for each, it grows from 190 to over 360 MB after 90 changes.
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=@DIR@/kosmicengine
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

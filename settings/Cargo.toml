@@ -1,0 +1,17 @@
+[package]
+name = "kosmicengine-settings"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+kosmicengine = { path = "../engine", default-features = false }
+libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = [
+    "wayland",
+    "tokio",
+    "a11y",
+    "xdg-portal",
+] }
+serde = "1"
+tokio = { version = "1", features = ["rt", "time"] }

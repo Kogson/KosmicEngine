@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The wallpaper service: shows a wallpaper behind the windows, gives the desktop the look that belongs to
+//! it, and goes on to the next one when its time is over.
+
+mod player;
+mod screen;
+
+use std::{
+    collections::HashSet,
+    io::Write,
+    os::unix::net::UnixStream,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use cosmic_config::{Config, ConfigSet, CosmicConfigEntry};
+
+use gst_gl_wayland::GLDisplayWayland;
+use kosmicengine::{
+    CONFIG, Settings, Wallpaper, cosmic, folder,
+    look::{self, Look},
+};
+use player::Player;
+use screen::Screen;
+
+/// How long one wallpaper fades into the next
+const FADE: Duration = Duration::from_secs(1);
+
+fn main() -> Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match &arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => serve(),
+        ["--restore"] => restore(),
+        ["--picture", file, to] => {
+            let moving = player::picture(Path::new(file), Path::new(to))?;
+            println!("{}", if moving { "moving" } else { "still" });
+            Ok(())
+        }
+        ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
+        ["--play", files @ ..] if !files.is_empty() => play(files),
+        _ => bail!(
+            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --film GIF OUT.webm | --play FILE...]"
+        ),
+    }
+}
+
+/// Says when the next wallpaper comes.
+struct Clock {
+    every: Duration,
+    last: Duration,
+}
+
+impl Clock {
+    fn new(minutes: u32) -> Self {
+        Self {
+            every: minute() * minutes.max(1),
+            last: Duration::ZERO,
+        }
+    }
+
+    /// `awake` is how long this program runs already. Nobody wants a change in the middle of a game.
+    fn due(&mut self, awake: Duration, fullscreen: bool) -> bool {
+        let due = !fullscreen && self.left(awake).is_zero();
+        if due {
+            self.last = awake;
+        }
+        due
+    }
+
+    fn left(&self, awake: Duration) -> Duration {
+        (self.last + self.every).saturating_sub(awake)
+    }
+}
+
+/// Shorter for trying it out
+fn minute() -> Duration {
+    let seconds = std::env::var("KOSMICENGINE_MINUTE").ok();
+    Duration::from_secs(seconds.and_then(|text| text.parse().ok()).unwrap_or(60))
+}
+
+/// The next wallpaper that is not known to be broken
+fn next(settings: &Settings, id: &str, broken: &HashSet<String>) -> Option<Wallpaper> {
+    let mut at = id.to_string();
+    for _ in &settings.list {
+        let wallpaper = settings.after(&at)?;
+        if wallpaper.id == id {
+            return None;
+        }
+        if !broken.contains(&wallpaper.id) {
+            return Some(wallpaper.clone());
+        }
+        at.clone_from(&wallpaper.id);
+    }
+    None
+}
+
+/// What is behind the windows right now
+struct Stage {
+    // These three end in this order: the players draw with the display, and that uses the connection of the screen.
+    /// One for each screen
+    players: Vec<Player>,
+    display: GLDisplayWayland,
+    screen: Screen,
+    bell: UnixStream,
+    ringer: UnixStream,
+    /// It rang during a fade.
+    rang: bool,
+}
+
+impl Stage {
+    fn new() -> Result<Self> {
+        gst::init()?;
+        let (bell, ringer) = UnixStream::pair()?;
+        let screen = Screen::new()?;
+        Ok(Self {
+            players: Vec::new(),
+            // SAFETY: see the order above.
+            display: unsafe { player::display(screen.connection()) }?,
+            screen,
+            bell,
+            ringer,
+            rang: false,
+        })
+    }
+
+    fn start(&mut self, file: &Path) -> Result<Vec<Player>> {
+        self.screen.show(true)?;
+        (self.screen.surfaces().iter())
+            .map(|target| {
+                let ringer = self.ringer.try_clone()?;
+                Player::start(file, target, &self.display, ringer)
+            })
+            .collect()
+    }
+
+    /// Fades to these, over the ones that play now. Nothing new: the old ones fade away.
+    fn fade_to(&mut self, new: Vec<Player>) -> Result<()> {
+        let start = Instant::now();
+        let appear = !new.is_empty();
+        while (appear || !self.players.is_empty()) && start.elapsed() < FADE {
+            let visible = start.elapsed().as_secs_f32() / FADE.as_secs_f32();
+            if appear {
+                new.iter().for_each(|player| player.fade(visible));
+            } else {
+                (self.players.iter()).for_each(|player| player.fade(1.0 - visible));
+            }
+            // What rings now is still there afterwards, because the settings are read again then.
+            self.rang |= self
+                .screen
+                .wait(&self.bell, Some(Duration::from_millis(16)))?;
+        }
+        new.iter().for_each(|player| player.fade(1.0));
+        self.players = new;
+        if !appear {
+            self.screen.show(false)?;
+        }
+        Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        self.players.iter().any(Player::failed)
+    }
+
+    /// Tells whether the settings may have changed or a video broke.
+    fn wait(&mut self, time: Option<Duration>) -> Result<bool> {
+        if !std::mem::take(&mut self.rang) {
+            return self.screen.wait(&self.bell, time);
+        }
+        Ok(true)
+    }
+
+    /// After a screen came or went, all of them get the video again. Tells whether that happened.
+    fn follow_screens(&mut self, file: &Path) -> Result<bool> {
+        let changed = self.screen.changed();
+        if changed {
+            self.players.clear();
+            self.screen.renew()?;
+            self.players = self.start(file)?;
+            self.players.iter().for_each(|player| player.fade(1.0));
+        }
+        Ok(changed)
+    }
+}
+
+/// For trying out: plays the files one after the other, each for 3 seconds, and stays at the last.
+fn play(files: &[&str]) -> Result<()> {
+    let mut stage = Stage::new()?;
+    for file in files {
+        let new = stage.start(Path::new(file))?;
+        stage.fade_to(new)?;
+        let shown = Instant::now();
+        while let Some(rest) = Duration::from_secs(3).checked_sub(shown.elapsed()) {
+            stage.wait(Some(rest))?;
+        }
+    }
+    while !stage.failed() {
+        stage.wait(None)?;
+        stage.follow_screens(Path::new(files[files.len() - 1]))?;
+    }
+    Ok(())
+}
+
+fn config() -> Result<Config> {
+    Ok(Config::new(CONFIG, Settings::VERSION)?)
+}
+
+/// What can't be read counts as not set.
+fn read(config: &Config) -> Settings {
+    Settings::get_entry(config).unwrap_or_else(|(_, settings)| settings)
+}
+
+fn serve() -> Result<()> {
+    let config = config()?;
+    let mut stage = Stage::new()?;
+    let ringer = stage.ringer.try_clone()?;
+    ringer.set_nonblocking(true)?; // when it is full, it rings already
+    let _watch = config.watch(move |_, _| {
+        let _ = (&ringer).write(&[1]);
+    })?;
+    let before = folder().join("before.ron");
+
+    let start = Instant::now();
+    let mut settings = read(&config);
+    let mut clock = Clock::new(settings.minutes);
+    let mut broken = HashSet::new();
+    let mut shown: Option<Wallpaper> = None;
+    let mut paused = false;
+    loop {
+        if !settings.on || settings.list.is_empty() {
+            if shown.take().is_some() || before.exists() {
+                look::bring_back(&cosmic(), &before)?;
+                stage.fade_to(Vec::new())?;
+            }
+        } else if let Some(wanted) = settings.shown().cloned()
+            && !broken.contains(&wanted.id)
+            && shown.as_ref() != Some(&wanted)
+        {
+            match show(&mut stage, &wanted, &before) {
+                Ok(()) => {
+                    clock.last = start.elapsed();
+                    paused = false;
+                    shown = Some(wanted);
+                }
+                Err(err) => {
+                    eprintln!("{} is skipped: {err:#}", wanted.name);
+                    broken.insert(wanted.id.clone());
+                    if let Some(next) = next(&settings, &wanted.id, &broken) {
+                        config.set("current", &next.id)?;
+                    }
+                }
+            }
+        }
+
+        let fullscreen = stage.screen.fullscreen();
+        if fullscreen != paused {
+            paused = fullscreen;
+            stage.players.iter().for_each(|player| player.pause(paused));
+        }
+        let awake = start.elapsed();
+        let on = settings.on && !settings.list.is_empty();
+        if on && clock.due(awake, fullscreen) {
+            // What did not work may work now, for example after the PC slept.
+            broken.clear();
+            let now = settings.shown().map_or("", |now| &now.id);
+            if let Some(next) = next(&settings, now, &broken) {
+                config.set("current", &next.id)?;
+            } else if shown.is_none() {
+                continue;
+            }
+        }
+        // Without this, an overdue change would make it spin until the game is over.
+        let left = clock.left(awake);
+        let time = (on && !left.is_zero()).then_some(left);
+        if stage.wait(time)? {
+            let new = read(&config);
+            if new.minutes != settings.minutes {
+                clock.every = minute() * new.minutes.max(1);
+            }
+            if new.list != settings.list || new.on != settings.on {
+                broken.clear();
+            }
+            settings = new;
+        }
+        if let Some(now) = &shown {
+            if stage.failed() {
+                broken.insert(now.id.clone());
+                if let Some(next) = next(&settings, &now.id, &broken) {
+                    config.set("current", &next.id)?;
+                }
+                stage.players.clear();
+                shown = None;
+            } else if now.moving && stage.follow_screens(Path::new(&now.file))? {
+                paused = false;
+            }
+        }
+    }
+}
+
+fn show(stage: &mut Stage, wallpaper: &Wallpaper, before: &Path) -> Result<()> {
+    let look = Look::load(&folder().join(&wallpaper.id).join("look.ron"))
+        .context("Its colors can't be read")?;
+    // First the video: if it does not play, the desktop stays as it is.
+    let new = if wallpaper.moving {
+        stage.start(Path::new(&wallpaper.file))?
+    } else {
+        Vec::new()
+    };
+    look::remember(&cosmic(), before)?;
+    look.apply(&cosmic())?;
+    stage.fade_to(new)
+}
+
+/// Brings back the look from before the wallpapers and switches them off.
+fn restore() -> Result<()> {
+    // In this order a running service finds nothing left to bring back, instead of doing it at the same time.
+    look::bring_back(&cosmic(), &folder().join("before.ron"))?;
+    Ok(config()?.set("on", false)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn waits_for_the_end_of_fullscreen() {
+        let mut clock = Clock::new(30);
+        assert!(!clock.due(MINUTE * 29, false));
+        assert!(!clock.due(MINUTE * 31, true));
+        assert!(clock.due(MINUTE * 40, false));
+        assert!(!clock.due(MINUTE * 69, false));
+        assert!(clock.due(MINUTE * 70, false));
+    }
+
+    #[test]
+    fn changes_only_once_after_a_long_wait() {
+        let mut clock = Clock::new(30);
+        assert!(clock.due(MINUTE * 95, false));
+        assert!(!clock.due(MINUTE * 95, false));
+    }
+
+    #[test]
+    fn skips_broken_ones_and_gives_up_when_all_are() {
+        let wallpaper = |id: &str| Wallpaper {
+            id: id.into(),
+            name: String::new(),
+            file: String::new(),
+            moving: true,
+            color: [0.0; 3],
+            light: false,
+        };
+        let settings = Settings {
+            list: ["red", "white", "blue"].map(wallpaper).into(),
+            ..Settings::default()
+        };
+        let next = |id: &str, broken: &[&str]| {
+            let broken = broken.iter().map(|id| id.to_string()).collect();
+            next(&settings, id, &broken).map(|wallpaper| wallpaper.id)
+        };
+        assert_eq!(next("red", &[]).as_deref(), Some("white"));
+        assert_eq!(next("red", &["white"]).as_deref(), Some("blue"));
+        assert_eq!(next("red", &["white", "blue"]), None);
+        assert_eq!(next("red", &["red", "white", "blue"]), None);
+    }
+}
