@@ -1,0 +1,25 @@
+#!/bin/sh
+# Removes KosmicEngine and brings the look from before back. The wallpapers and settings stay.
+set -eu
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+app=$data/kosmicengine
+kosmic=$data/kosmic
+id=io.github.kogson.KosmicEngine
+
+# As a part of Kosmic, only Kosmic knows whether something else still needs its window. It runs this again with KOSMIC.
+if [ -z "${KOSMIC:-}" ] && [ -x "$kosmic/remove.sh" ] && grep -qx kosmicengine "$kosmic/parts" 2>/dev/null; then
+	exec "$kosmic/remove.sh" kosmicengine
+fi
+
+# Before everything else: if the look from before can't be brought back, nothing is removed.
+systemctl --user disable --now kosmicengine 2>/dev/null || true
+# If the program is gone, that worked already and something later failed.
+[ ! -e "$app/kosmicengine" ] || "$app/kosmicengine" --restore
+rm -f "$app/kosmicengine" "$app/kosmicengine-settings" "$units/kosmicengine.service" \
+	"$data/applications/$id.desktop" "$data/icons/hicolor/scalable/apps/$id.svg"
+systemctl --user daemon-reload
+rm -f "$app/remove.sh"
+rmdir "$app/wallpapers" "$app" 2>/dev/null || true
+echo "KosmicEngine is removed."
+[ ! -d "$app/wallpapers" ] || echo "Your wallpapers are still in $app/wallpapers. Delete that folder if you don't need them."
