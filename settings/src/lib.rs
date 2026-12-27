@@ -17,7 +17,7 @@ use std::{
 use cosmic::{
     Element,
     app::Task,
-    cosmic_config::{self, ConfigSet, CosmicConfigEntry},
+    cosmic_config::{self, ConfigGet, ConfigSet, CosmicConfigEntry},
     dialog::file_chooser::{self, FileFilter},
     iced::{Alignment, Color, ContentFit, Length, Subscription},
     widget::{
@@ -275,6 +275,20 @@ impl Page {
         }
     }
 
+    /// Takes over the list on the disk, which another window may have changed. Only what is not saved yet stays.
+    fn read_list(&mut self) {
+        let Some(Ok(mut list)) = (self.config.as_ref()).map(|c| c.get::<Vec<Wallpaper>>("list"))
+        else {
+            return;
+        };
+        for wallpaper in &mut list {
+            if let Some(changed) = self.changed().find(|mine| mine.id == wallpaper.id) {
+                wallpaper.clone_from(changed);
+            }
+        }
+        self.settings.list = list;
+    }
+
     /// The wallpapers whose look does not fit anymore
     fn changed(&self) -> impl Iterator<Item = &Wallpaper> {
         (self.settings.list.iter()).filter(|wallpaper| self.changed.contains(&wallpaper.id))
@@ -341,6 +355,7 @@ impl Page {
                 self.adding.pop_front();
                 match added {
                     Ok(wallpaper) => {
+                        self.read_list();
                         self.settings.list.push(wallpaper);
                         self.save("list", self.settings.list.clone());
                     }
@@ -349,6 +364,7 @@ impl Page {
                 return self.add_next();
             }
             Message::Remove(id) => {
+                self.read_list();
                 self.settings.list.retain(|wallpaper| wallpaper.id != id);
                 self.save("list", self.settings.list.clone());
                 if let Err(err) = remove(&id, &kosmicengine::folder()) {
@@ -404,6 +420,7 @@ impl Page {
                 );
             }
             Message::LookMade(change, made) if change == self.changes => {
+                self.read_list();
                 self.changed.clear();
                 match made {
                     Ok(()) => self.save("list", self.settings.list.clone()),
@@ -413,9 +430,9 @@ impl Page {
             // There was another change since then, which makes them all again.
             Message::MakeLook(_) | Message::LookMade(..) => {}
             Message::Settings(settings) => {
-                // Only this page changes the list, and it may be ahead of the disk.
                 let list = std::mem::take(&mut self.settings.list);
                 self.settings = Settings { list, ..settings };
+                self.read_list();
             }
             Message::Problem(problem) => self.problem = Some(problem),
         }
@@ -429,6 +446,7 @@ impl Page {
 
     /// Call this before the window closes.
     pub fn close(&mut self) {
+        self.read_list();
         let wallpapers = self.changed().cloned().collect::<Vec<_>>();
         if !wallpapers.is_empty() && here(|places| make_looks(&wallpapers, places)).is_ok() {
             self.save("list", self.settings.list.clone());
@@ -606,6 +624,83 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A window with the settings in this folder.
+    fn window(folder: &Path) -> Page {
+        let config = cosmic_config::Config::with_custom_path(CONFIG, 1, folder.into()).unwrap();
+        Page {
+            settings: Settings::get_entry(&config).unwrap_or_else(|(_, settings)| settings),
+            config: Some(config),
+            ..Page::new()
+        }
+    }
+
+    /// What happens when the settings on the disk changed.
+    fn follow(page: &mut Page) {
+        let settings = Settings::get_entry(page.config.as_ref().unwrap());
+        let settings = settings.unwrap_or_else(|(_, settings)| settings);
+        let _ = page.update(Message::Settings(settings));
+    }
+
+    fn wallpaper(id: &str) -> Message {
+        Message::Added(Ok(Wallpaper {
+            id: id.into(),
+            name: id.into(),
+            file: String::new(),
+            moving: true,
+            color: [0.0; 3],
+            light: false,
+        }))
+    }
+
+    fn ids(page: &Page) -> Vec<&str> {
+        let list = page.settings.list.iter();
+        list.map(|wallpaper| wallpaper.id.as_str()).collect()
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_wallpapers() {
+        let test = Test::new("two", "");
+        let (mut one, mut two) = (window(&test.0), window(&test.0));
+        let _ = one.update(wallpaper("test-1"));
+        let _ = two.update(wallpaper("test-2")); // before it heard of the first one
+        assert_eq!(ids(&two), ["test-1", "test-2"]);
+        let _ = one.update(Message::Remove("test-1".into()));
+        assert_eq!(ids(&one), ["test-2"]);
+        follow(&mut two);
+        assert_eq!(ids(&two), ["test-2"]);
+        assert_eq!(ids(&window(&test.0)), ["test-2"]);
+    }
+
+    #[test]
+    fn a_color_that_is_not_saved_yet_stays() {
+        let test = Test::new("color", "");
+        let mut one = window(&test.0);
+        let _ = one.update(wallpaper("test-1"));
+        let _ = one.update(wallpaper("test-2"));
+        let mut two = window(&test.0);
+        let _ = one.update(Message::Light("test-1".into(), true));
+        let _ = two.update(Message::Remove("test-2".into()));
+        follow(&mut one);
+        assert_eq!(ids(&one), ["test-1"]);
+        assert!(one.settings.list[0].light);
+        let _ = one.update(Message::LookMade(one.changes, Ok(())));
+        follow(&mut two);
+        assert!(two.settings.list[0].light);
+        assert_eq!(ids(&two), ["test-1"]);
+    }
+
+    #[test]
+    fn a_list_that_cant_be_read_is_not_taken_over() {
+        let test = Test::new("unreadable", "");
+        let mut one = window(&test.0);
+        let _ = one.update(wallpaper("test-1"));
+        let list = test.0.join(format!("cosmic/{CONFIG}/v1/list"));
+        fs::write(&list, "broken").unwrap();
+        follow(&mut one);
+        let _ = one.update(wallpaper("test-2"));
+        assert_eq!(ids(&window(&test.0)), ["test-1", "test-2"]);
     }
 
     #[test]
