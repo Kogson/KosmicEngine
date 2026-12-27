@@ -48,12 +48,15 @@ is "and it says where" "$(grep -c "$app/wallpapers" "$HOME/out")" "1"
 new_home; install; remove
 is "nothing left without wallpapers" "$(left)$(ls "$share/kosmicengine" 2>/dev/null)" ""
 
-new_home; install
+new_home; install; mkdir "$app/wallpapers"; touch "$app/wallpapers/before.ron" # the look from before
 printf '#!/bin/sh\nexit 1\n' >"$app/kosmicengine"
-if "$app/remove.sh" >/dev/null 2>&1; then echo "removed without the old look"; exit 1; fi
+if "$app/remove.sh" >"$HOME/out" 2>&1; then echo "removed without the old look"; exit 1; fi
+is "and it says so" "$(grep -c 'nothing was removed' "$HOME/out")" "1"
 is "a look that can't be brought back removes nothing" "$(entries)$(ls "$app" "$units" | grep -c kosmicengine)" "KosmicEngine 4"
-rm "$app/kosmicengine"; remove
+rm "$app/kosmicengine" "$app/wallpapers/before.ron"; remove
 is "removing goes on where it stopped" "$(left)" ""
+new_home; install; printf '#!/bin/sh\nexit 127\n' >"$app/kosmicengine"; remove
+is "without a look to lose, one that never ran can go" "$(left)" ""
 
 new_home; packages gstreamer1.0-libav
 if "$repo/install.sh" >"$work/out" 2>&1; then echo "missing video packages accepted"; exit 1; fi
@@ -65,6 +68,8 @@ is "the check changes nothing" "$(ls -A "$HOME")" "out"
 mkdir "$work/few"; ln -s /usr/bin/* "$work/few"; rm "$work/few/dpkg-query"; mv "$work/tools/dpkg-query" "$work"
 PATH="$work/tools:$work/few" install; mv "$work/dpkg-query" "$work/tools"
 is "without dpkg it says what it needs" "$(entries)$(grep -c libav "$HOME/out")$(grep -c apt "$HOME/out")" "KosmicEngine 10"
+new_home; tool dpkg-query 'exit 1'; install; packages # there for other reasons, and knows nothing
+is "the same with an empty dpkg" "$(entries)$(grep -c libav "$HOME/out")$(grep -c apt "$HOME/out")" "KosmicEngine 10"
 
 # With Kosmic it is a page there and not an app of its own.
 new_home; KOSMIC=1 install

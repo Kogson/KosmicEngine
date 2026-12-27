@@ -15,7 +15,13 @@ fi
 # Before everything else: if the look from before can't be brought back, nothing is removed.
 systemctl --user disable --now kosmicengine 2>/dev/null || true
 # If the program is gone, that worked already and something later failed.
-[ ! -e "$app/kosmicengine" ] || "$app/kosmicengine" --restore
+if [ -e "$app/kosmicengine" ] && ! "$app/kosmicengine" --restore; then
+	# Without this file it never changed anything, for example because it does not run on this system at all.
+	if [ -e "$app/wallpapers/before.ron" ]; then
+		echo "The look from before can't be brought back, so nothing was removed. KosmicEngine is only switched off." >&2
+		exit 1
+	fi
+fi
 rm -f "$app/kosmicengine" "$app/kosmicengine-settings" "$units/kosmicengine.service" \
 	"$data/applications/$id.desktop" "$data/icons/hicolor/scalable/apps/$id.svg"
 systemctl --user daemon-reload

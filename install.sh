@@ -10,7 +10,8 @@ id=io.github.kogson.KosmicEngine
 # The download for people without Rust has all programs in here.
 [ ! -d ready ] || export BUILT="$PWD/ready"
 
-if command -v dpkg-query >/dev/null; then
+# Other systems can have dpkg too, but it knows nothing there, not even itself.
+if dpkg-query -W dpkg >/dev/null 2>&1; then
 	missing=
 	for package in gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav; do
 		case $(dpkg-query -W -f '${db:Status-Status}' "$package" 2>/dev/null) in
