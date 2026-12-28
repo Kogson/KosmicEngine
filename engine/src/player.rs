@@ -800,31 +800,12 @@ pub fn picture(file: &Path, to: &Path) -> Result<bool> {
 pub fn seamless(file: &Path) -> Result<bool> {
     const SIZE: (usize, usize) = (480, 270);
     const NEAR: usize = 12;
-    gst::init()?;
-    let source = source(file)?;
-    let convert = gst::ElementFactory::make("videoconvert").build()?;
-    let scale = gst::ElementFactory::make("videoscale").build()?;
-    let small = format!(
-        "video/x-raw, format=GRAY8, width={}, height={}",
-        SIZE.0, SIZE.1
-    );
-    let sink = gst_app::AppSink::builder()
-        .caps(&small.parse::<gst::Caps>()?)
-        .sync(false)
-        .max_buffers(4)
-        .build();
-    let pipeline = gst::Pipeline::new();
-    pipeline.add_many([&source, &convert, &scale, sink.upcast_ref()])?;
-    gst::Element::link_many([&convert, &scale, sink.upcast_ref()])?;
-    let entry = convert.static_pad("sink");
-    join(&source, entry.context("videoconvert has no sink")?);
-    let bus = pipeline.bus().context("The pipeline has no bus")?;
+    let small = format!("format=GRAY8, width={}, height={}", SIZE.0, SIZE.1);
+    let video = Video::open(file, &small)?;
     let next = || -> Result<Option<Vec<u8>>> {
-        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5));
-        let Some(sample) = sample else {
+        let Some(picture) = video.next()? else {
             return Ok(None);
         };
-        let picture = sample.buffer().context("There is no picture in it")?;
         Ok(Some(picture.map_readable()?.to_vec()))
     };
     let step = |one: &[u8], two: &[u8]| -> u64 {
@@ -835,33 +816,114 @@ pub fn seamless(file: &Path) -> Result<bool> {
         let steps = pictures.windows(2).map(|two| step(&two[0], &two[1]));
         steps.max().unwrap_or(0)
     };
-    let seamless = (|| {
-        wait_for_picture(&pipeline, &bus)?;
-        let length = pipeline.query_duration::<gst::ClockTime>();
-        let length = length.context("It has no length")?;
-        pipeline.set_state(gst::State::Playing)?;
-        let mut start = Vec::new();
-        while start.len() < NEAR
-            && let Some(picture) = next()?
-        {
-            start.push(picture);
-        }
-        let near_end = length.saturating_sub(gst::ClockTime::from_mseconds(500));
-        pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, near_end)?;
-        let mut end = Vec::new();
-        while let Some(picture) = next()? {
-            end.push(picture);
-        }
-        let end = &end[end.len().saturating_sub(NEAR)..];
-        let (Some(first), Some(last)) = (start.first(), end.last()) else {
-            bail!("There is no picture in it");
+    let mut start = Vec::new();
+    while start.len() < NEAR
+        && let Some(picture) = next()?
+    {
+        start.push(picture);
+    }
+    let near_end = (video.length).saturating_sub(gst::ClockTime::from_mseconds(500));
+    let exactly = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
+    video.pipeline.seek_simple(exactly, near_end)?;
+    let mut end = Vec::new();
+    while let Some(picture) = next()? {
+        end.push(picture);
+    }
+    let end = &end[end.len().saturating_sub(NEAR)..];
+    let (Some(first), Some(last)) = (start.first(), end.last()) else {
+        bail!("There is no picture in it");
+    };
+    // Half a shade is nothing but noise.
+    let noise = (SIZE.0 * SIZE.1 / 2) as u64;
+    Ok(step(last, first) <= largest(&start).max(largest(end)).max(noise))
+}
+
+/// A video as single pictures, as fast as they can be decoded
+pub struct Video {
+    pipeline: gst::Pipeline,
+    bus: gst::Bus,
+    /// Gets the pictures as they are in the file
+    entry: gst::Pad,
+    sink: gst_app::AppSink,
+    pub length: gst::ClockTime,
+}
+
+impl Video {
+    /// `what` says how the pictures should be, like `format=Y444, width=640`.
+    pub fn open(file: &Path, what: &str) -> Result<Self> {
+        gst::init()?;
+        let source = source(file)?;
+        let convert = gst::ElementFactory::make("videoconvert").build()?;
+        let scale = gst::ElementFactory::make("videoscale")
+            .property_from_str("method", "lanczos")
+            .build()?;
+        let what = format!("video/x-raw, pixel-aspect-ratio=1/1, {what}");
+        let sink = gst_app::AppSink::builder()
+            .caps(&what.parse::<gst::Caps>()?)
+            .sync(false)
+            .max_buffers(4)
+            .build();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&source, &convert, &scale, sink.upcast_ref()])?;
+        gst::Element::link_many([&convert, &scale, sink.upcast_ref()])?;
+        let entry = convert.static_pad("sink");
+        let entry = entry.context("videoconvert has no sink")?;
+        join(&source, entry.clone());
+        let bus = pipeline.bus().context("The pipeline has no bus")?;
+        let mut video = Self {
+            pipeline,
+            bus,
+            entry,
+            sink,
+            length: gst::ClockTime::ZERO,
         };
-        // Half a shade is nothing but noise.
-        let noise = (SIZE.0 * SIZE.1 / 2) as u64;
-        Ok(step(last, first) <= largest(&start).max(largest(end)).max(noise))
-    })();
-    let _ = pipeline.set_state(gst::State::Null);
-    seamless
+        wait_for_picture(&video.pipeline, &video.bus)?;
+        let length = video.pipeline.query_duration::<gst::ClockTime>();
+        video.length = length.context("It has no length")?;
+        video.pipeline.set_state(gst::State::Playing)?;
+        Ok(video)
+    }
+
+    pub fn next(&self) -> Result<Option<gst::Buffer>> {
+        let sample = (self.sink).try_pull_sample(gst::ClockTime::from_seconds(20));
+        if let Some(sample) = sample {
+            return Ok(sample.buffer_owned());
+        }
+        if let Some(message) = self.bus.pop_filtered(&[gst::MessageType::Error])
+            && let gst::MessageView::Error(err) = message.view()
+        {
+            bail!("{}", err.error());
+        }
+        ensure!(self.sink.is_eos(), "It stops in the middle");
+        Ok(None)
+    }
+
+    /// How many pictures a second the file says that it has
+    pub fn rate(&self) -> Option<gst::Fraction> {
+        self.entry
+            .current_caps()?
+            .structure(0)?
+            .get("framerate")
+            .ok()
+    }
+
+    pub fn colors(&self) -> Option<gst_video::VideoColorimetry> {
+        let caps = self.entry.current_caps()?;
+        Some(gst_video::VideoInfo::from_caps(&caps).ok()?.colorimetry())
+    }
+
+    /// In pixels
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let caps = self.entry.current_caps()?;
+        let pixels = |name| caps.structure(0)?.get::<i32>(name).ok()?.try_into().ok();
+        Some((pixels("width")?, pixels("height")?))
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
 }
 
 /// Makes a video of a gif, because GStreamer can't read moving gifs. It is also less work to play.

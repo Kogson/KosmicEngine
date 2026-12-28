@@ -13,6 +13,7 @@ if [ -z "${KOSMIC:-}" ] && [ -x "$kosmic/remove.sh" ] && grep -qx kosmicengine "
 fi
 
 # Before everything else: if the wallpaper from before can't be brought back, nothing is removed.
+systemctl --user stop kosmicengine-smooth 2>/dev/null || true
 systemctl --user disable --now kosmicengine 2>/dev/null || true
 # If the program is gone, that worked already and something later failed.
 if [ -e "$app/kosmicengine" ] && ! "$app/kosmicengine" --restore; then
@@ -25,6 +26,7 @@ fi
 rm -f "$app/kosmicengine" "$app/kosmicengine-settings" "$units/kosmicengine.service" \
 	"$data/applications/$id.desktop" "$data/icons/hicolor/scalable/apps/$id.svg"
 systemctl --user daemon-reload
+rm -rf "$app/rife"
 rm -f "$app/remove.sh"
 rmdir "$app/wallpapers" "$app" 2>/dev/null || true
 echo "KosmicEngine is removed."

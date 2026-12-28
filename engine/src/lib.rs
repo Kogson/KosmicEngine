@@ -27,6 +27,31 @@ pub struct Settings {
     /// The `id` of the one that is shown. The app and the service both change it.
     pub current: String,
     pub graphics: Graphics,
+    /// The service's other job, see `--smooth`
+    pub making: Option<Making>,
+}
+
+/// The wallpaper that gets more pictures a second right now, or did not get them
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Making {
+    /// Of the wallpaper
+    pub id: String,
+    /// From 0 to 1
+    pub done: f32,
+    /// How many minutes it still takes, once that is known
+    pub left: Option<u32>,
+    /// The number of the program that does it
+    pub process: u32,
+    pub problem: Option<String>,
+}
+
+impl Making {
+    /// It may have ended without a word, for example with the PC.
+    pub fn goes_on(&self) -> bool {
+        let name = std::fs::read_to_string(format!("/proc/{}/comm", self.process));
+        self.problem.is_none() && name.is_ok_and(|name| name.trim() == "kosmicengine")
+    }
 }
 
 impl Default for Settings {
@@ -37,6 +62,7 @@ impl Default for Settings {
             list: Vec::new(),
             current: String::new(),
             graphics: Graphics::default(),
+            making: None,
         }
     }
 }
@@ -216,6 +242,22 @@ pub struct Wallpaper {
 }
 
 impl Wallpaper {
+    /// The copy with more pictures a second, next to the original
+    pub fn smooth(&self) -> PathBuf {
+        Path::new(&self.file).with_file_name("smooth.mp4")
+    }
+
+    pub fn is_smooth(&self) -> bool {
+        Path::new(&self.file) == self.smooth()
+    }
+
+    /// The file that was added
+    pub fn original(&self) -> Option<PathBuf> {
+        let folder = Path::new(&self.file).parent()?;
+        let files = std::fs::read_dir(folder).ok()?.flatten();
+        (files.map(|file| file.path())).find(|file| file.file_stem() == Some("wallpaper".as_ref()))
+    }
+
     /// A picture that is shown as it is needs no player: COSMIC does that already, for nothing.
     pub fn needs_player(&self) -> bool {
         let normal = Look::default();
@@ -278,6 +320,11 @@ pub fn folder() -> PathBuf {
 /// The service, wherever the settings are open: in their own window or in Kosmic.
 pub fn program() -> PathBuf {
     folder().with_file_name("kosmicengine")
+}
+
+/// The AI that draws pictures in between. Not everyone has it.
+pub fn artist() -> PathBuf {
+    folder().with_file_name("rife")
 }
 
 /// COSMIC's settings

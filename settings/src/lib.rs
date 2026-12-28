@@ -20,7 +20,7 @@ use cosmic::{
     dialog::file_chooser::{self, FileFilter},
     iced::Subscription,
 };
-use kosmicengine::{CONFIG, Graphics, Look, Settings, Wallpaper};
+use kosmicengine::{CONFIG, Graphics, Look, Making, Settings, Wallpaper};
 
 pub const APP_ID: &str = CONFIG;
 
@@ -119,6 +119,24 @@ fn ask(program: &Path, task: &[&OsStr]) -> Result<String, String> {
     Err(problem.trim_start_matches("Error: ").into())
 }
 
+/// Starts it next to the window, which can be closed then. There is only one at a time, because they have one name.
+fn make_smoother(id: &str) -> Result<(), String> {
+    let started = Command::new("systemd-run")
+        .args(["--user", "--quiet", "--collect", "--nice=19"])
+        .args([
+            "--unit=kosmicengine-smooth",
+            "--description=Makes a wallpaper smoother (KosmicEngine)",
+        ])
+        .arg(kosmicengine::program())
+        .args(["--smooth", id])
+        .output();
+    match started {
+        Ok(started) if started.status.success() => Ok(()),
+        Ok(started) => Err(String::from_utf8_lossy(&started.stderr).trim().into()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Deletes our copy, never the original.
 fn remove(id: &str, folder: &Path) -> io::Result<()> {
     let mut parts = Path::new(id).components();
@@ -189,6 +207,11 @@ pub enum Message {
     LookForAll,
     Graphics(Graphics),
     Save,
+    /// Lets an AI make a copy with more pictures a second.
+    MakeSmoother(String),
+    StopMaking,
+    /// Shows the copy, or the original again
+    Smooth(bool),
     /// The settings on the disk, which the service changes too
     Settings(Settings),
     Problem(String),
@@ -339,6 +362,40 @@ impl Page {
                 return self.save_soon();
             }
             Message::Save => self.save_changes(),
+            Message::MakeSmoother(id) => {
+                self.problem = None;
+                self.settings.making = Some(Making {
+                    id: id.clone(),
+                    ..Making::default()
+                });
+                return beside(
+                    move |_| make_smoother(&id),
+                    |started| match started {
+                        Ok(()) => Message::Save,
+                        Err(err) => Message::Problem(format!("The AI can't be started: {err}")),
+                    },
+                );
+            }
+            Message::StopMaking => {
+                self.settings.making = None;
+                self.save("making", None::<Making>);
+            }
+            Message::Smooth(smooth) => {
+                self.read_list();
+                let current = self.settings.shown().map(|shown| shown.id.clone());
+                let mut list = self.settings.list.iter_mut();
+                if let Some(shown) = list.find(|wallpaper| Some(&wallpaper.id) == current.as_ref())
+                    && let Some(file) = (if smooth {
+                        Some(shown.smooth())
+                    } else {
+                        shown.original()
+                    })
+                    && let Some(file) = file.to_str()
+                {
+                    shown.file = file.into();
+                    self.save_list();
+                }
+            }
             Message::Add => {
                 self.problem = None;
                 return cosmic::task::future(pick());
@@ -383,7 +440,11 @@ impl Page {
                 };
                 self.read_list();
             }
-            Message::Problem(problem) => self.problem = Some(problem),
+            Message::Problem(problem) => {
+                self.problem = Some(problem);
+                // What never started does not go on either.
+                self.settings.making.take_if(|making| making.process == 0);
+            }
         }
         Task::none()
     }
@@ -529,6 +590,35 @@ mod tests {
         assert_eq!(page.settings.list[2].look.loop_fade, 0.0);
         page.settings.list[2].look.loop_fade = gray.loop_fade;
         assert_eq!(grays(&page), [true; 3]);
+    }
+
+    #[test]
+    fn the_smooth_copy_can_be_switched_off_and_on() {
+        let test = Test::new("smooth", "");
+        let folder = test.0.join("wallpapers/one");
+        fs::create_dir_all(&folder).unwrap();
+        for file in ["wallpaper.webm", "smooth.mp4", "picture.jpg"] {
+            fs::write(folder.join(file), "").unwrap();
+        }
+        let mut page = page(&["other", "one"]);
+        page.settings.list[1].file = folder.join("smooth.mp4").to_str().unwrap().into();
+        page.settings.current = "one".into();
+        let file = |page: &Page| PathBuf::from(&page.settings.list[1].file);
+        let _ = page.update(Message::Smooth(false));
+        assert_eq!(file(&page), folder.join("wallpaper.webm"));
+        assert!(!page.settings.list[1].is_smooth());
+        let _ = page.update(Message::Smooth(true));
+        assert_eq!(file(&page), folder.join("smooth.mp4"));
+        assert_eq!(page.settings.list[0].file, "");
+    }
+
+    #[test]
+    fn what_cant_start_is_not_shown_as_running() {
+        let mut page = page(&["one"]);
+        let _ = page.update(Message::MakeSmoother("one".into()));
+        assert_eq!(page.settings.making.as_ref().unwrap().id, "one");
+        let _ = page.update(Message::Problem("no systemd".into()));
+        assert_eq!(page.settings.making, None);
     }
 
     #[test]

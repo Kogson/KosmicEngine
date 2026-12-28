@@ -34,8 +34,8 @@ gst-gl = { package = "gstreamer-gl", version = "0.25", features = ["v1_24"], opt
 gst-gl-wayland = { package = "gstreamer-gl-wayland", version = "0.25", features = ["v1_24"], optional = true }
 gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_24"], optional = true }
 cosmic-config = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["macro"] }
-rustix = { version = "1", features = ["event"], optional = true }
-image = { version = "0.25.10", default-features = false, features = ["gif"], optional = true }
+rustix = { version = "1", features = ["event", "process"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png"], optional = true }
 ron = "0.12"
 sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }

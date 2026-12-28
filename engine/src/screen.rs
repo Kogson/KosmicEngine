@@ -214,6 +214,20 @@ impl Screen {
         Ok(targets.collect())
     }
 
+    /// The size in pixels and the pictures a second of every screen
+    pub fn modes(&self) -> Vec<((u32, u32), f64)> {
+        let outputs = &self.state.outputs;
+        let infos = outputs.outputs().filter_map(|output| outputs.info(&output));
+        let modes = infos.filter_map(|info| info.modes.into_iter().find(|mode| mode.current));
+        modes
+            .map(|mode| {
+                let (width, height) = mode.dimensions;
+                let size = (width.max(0) as u32, height.max(0) as u32);
+                (size, f64::from(mode.refresh_rate) / 1000.0)
+            })
+            .collect()
+    }
+
     /// Whether a screen came, went or got another size since the last time.
     pub fn changed(&mut self) -> bool {
         std::mem::take(&mut self.state.changed)

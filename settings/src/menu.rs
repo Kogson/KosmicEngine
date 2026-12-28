@@ -9,7 +9,7 @@ use cosmic::{
     iced::{Alignment, Length},
     widget,
 };
-use kosmicengine::{Fit, Graphics, Look, Settings, Wallpaper};
+use kosmicengine::{Fit, Graphics, Look, Settings, Wallpaper, artist};
 
 use crate::{MINUTES, Message, Page};
 
@@ -38,10 +38,11 @@ impl Page {
         widget::responsive(move |size| {
             let wide = size.width >= WIDE;
             let shown = self.settings.shown();
-            let page = widget::column::with_capacity(5)
+            let page = widget::column::with_capacity(6)
                 .push_maybe((self.problem.as_ref()).map(|text| widget::warning(text.as_str())))
                 .push(card(self.change(wide)))
                 .push(card(self.wallpapers(shown)))
+                .push_maybe(shown.and_then(|shown| self.smoother(shown)).map(card))
                 .push_maybe(shown.map(|shown| card(look(shown, wide))))
                 .push(card(graphics(self.settings.graphics, wide)))
                 .spacing(space.space_xxs);
@@ -77,6 +78,49 @@ impl Page {
             ],
             wide,
         )
+    }
+
+    /// More pictures a second for the one that is shown, drawn by an AI. Without the AI, only a copy that is there already.
+    fn smoother(&self, shown: &Wallpaper) -> Option<Element<'_, Message>> {
+        let copy = shown.is_smooth() || shown.smooth().exists();
+        if !shown.moving || !copy && !artist().exists() {
+            return None;
+        }
+        if copy {
+            let on = widget::toggler(shown.is_smooth()).on_toggle(Message::Smooth);
+            return Some(hint(
+                option("Smoother copy", on),
+                "With pictures in between that an AI drew. Switched off, the original is back",
+            ));
+        }
+        let making = self.settings.making.as_ref();
+        let ours = making.filter(|making| making.id == shown.id);
+        if let Some(problem) = ours.and_then(|making| making.problem.as_ref()) {
+            let again =
+                widget::button::text("Try again").on_press(Message::MakeSmoother(shown.id.clone()));
+            return Some(line(format!("It did not get smoother: {problem}"), again));
+        }
+        // Until it says something itself, it is still starting.
+        let goes_on = making.is_some_and(|making| making.process == 0 || making.goes_on());
+        if let Some(making) = ours.filter(|_| goes_on) {
+            let left = match making.left {
+                None => String::new(),
+                Some(0..=90) => format!(", {} min left", making.left.unwrap_or_default().max(1)),
+                Some(minutes) => format!(", {:.1} h left", minutes as f32 / 60.0),
+            };
+            let text = format!("Making it smoother… {}{left}", percent(making.done));
+            let stop = widget::button::text("Stop").on_press(Message::StopMaking);
+            return Some(hint(
+                line(text, stop),
+                "You can close this window. It waits while something is fullscreen",
+            ));
+        }
+        let make = widget::button::text("Make smoother")
+            .on_press_maybe((!goes_on).then(|| Message::MakeSmoother(shown.id.clone())));
+        Some(hint(
+            line("More pictures a second".into(), make),
+            "An AI draws the ones in between, as many as your screen can show. That takes minutes to hours, but only once",
+        ))
     }
 
     /// All of them as pictures. The options below belong to the one that is shown.
@@ -388,6 +432,15 @@ fn in_line<'a>(
     what: impl Into<Element<'a, Message>>,
 ) -> widget::Container<'a, Message, cosmic::Theme> {
     widget::container(what).center_y(ROW)
+}
+
+/// A text that can be long, and what to do about it
+fn line<'a>(text: String, button: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::row::with_capacity(2)
+        .push(widget::text::body(text).width(Length::Fill))
+        .push(button)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn hint<'a>(what: impl Into<Element<'a, Message>>, text: &'static str) -> Element<'a, Message> {

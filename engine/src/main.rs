@@ -2,6 +2,7 @@
 
 //! The wallpaper service: shows a wallpaper behind the windows, and goes on to the next one when its time is over.
 
+mod fps;
 mod player;
 mod screen;
 mod smooth;
@@ -26,6 +27,7 @@ use kosmicengine::{
 use player::Player;
 use screen::Screen;
 
+const POWER: &str = "/sys/class/power_supply";
 /// The same wallpaper with another look
 const QUICK_FADE: Duration = Duration::from_millis(200);
 /// How often to look whether the PC runs on its battery. Nobody tells us.
@@ -46,9 +48,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
+        ["--smooth", id] => fps::make(id),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --play FILE...]"
+            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
         ),
     }
 }
@@ -315,7 +318,7 @@ fn serve() -> Result<()> {
         let graphics = &settings.graphics;
         let pause = graphics.pause_fullscreen && fullscreen
             || graphics.pause_maximized && stage.screen.maximized()
-            || graphics.pause_battery && on_battery(Path::new("/sys/class/power_supply"));
+            || graphics.pause_battery && on_battery(Path::new(POWER));
         if paused != Some(pause) {
             paused = Some(pause);
             stage.players.iter().for_each(|player| player.pause(pause));
