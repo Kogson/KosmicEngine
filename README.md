@@ -5,8 +5,11 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
 - **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want.
-- **Every wallpaper has its own look:** fit, zoom, position, speed, mirror, brightness, contrast, gamma, saturation, hue,
-  warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
+- **Sharp.** A 4K or 1080p video on a 1440p screen is scaled with Lanczos, like in a good photo editor.
+- **No jump where a video starts again:** its end fades into its start. Videos that loop by themselves are recognized and
+  stay as they are.
+- **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
+  saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
   wallpaper pauses. It can also pause for maximized windows and on battery, show fewer pictures a second, or draw in a
   lower resolution. A picture without effects costs nothing.

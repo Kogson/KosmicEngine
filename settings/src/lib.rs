@@ -66,7 +66,7 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
         let video = copy.with_extension("webm");
         ask(
             places.program,
-            ["--film".as_ref(), copy.as_os_str(), video.as_os_str()],
+            &["--film".as_ref(), copy.as_os_str(), video.as_os_str()],
         )?;
         fs::remove_file(&copy).map_err(text)?;
         copy = video;
@@ -75,8 +75,17 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
     let picture = folder.join("picture.jpg");
     let answer = ask(
         places.program,
-        ["--picture".as_ref(), copy.as_os_str(), picture.as_os_str()],
+        &["--picture".as_ref(), copy.as_os_str(), picture.as_os_str()],
     )?;
+    let moving = answer.trim() == "moving";
+    let mut look = Look::default();
+    // Without an answer, it gets the fade like most videos.
+    if moving
+        && ask(places.program, &["--seamless".as_ref(), copy.as_os_str()])
+            .is_ok_and(|answer| answer.trim() == "true")
+    {
+        look.loop_fade = 0.0;
+    }
     let picture = image::open(&picture).map_err(|err| err.to_string())?;
     image::imageops::thumbnail(&picture.to_rgb8(), 320, 180)
         .save(folder.join("small.jpg"))
@@ -89,15 +98,15 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
             .to_string_lossy()
             .into(),
         file: copy.to_str().ok_or("Its folder has a strange name")?.into(),
-        moving: answer.trim() == "moving",
+        moving,
         color: [0.0; 3],
         light: false,
-        look: Look::default(),
+        look,
     })
 }
 
 /// Runs the service for one task and returns what it says.
-fn ask(program: &Path, task: [&OsStr; 3]) -> Result<String, String> {
+fn ask(program: &Path, task: &[&OsStr]) -> Result<String, String> {
     let answer = Command::new(program).args(task).output().map_err(|err| {
         format!("The wallpaper service does not start, run install.sh again ({err})")
     })?;
@@ -276,10 +285,12 @@ impl Page {
         }
     }
 
-    fn change_looks(&mut self, look: Look, of: impl Fn(&Wallpaper) -> bool) -> Task<Message> {
-        for wallpaper in self.settings.list.iter_mut().filter(|w| of(w)) {
-            wallpaper.look = look;
-            self.changed.push(wallpaper.id.clone());
+    fn change_looks(&mut self, new: impl Fn(&Wallpaper) -> Option<Look>) -> Task<Message> {
+        for wallpaper in &mut self.settings.list {
+            if let Some(look) = new(wallpaper) {
+                wallpaper.look = look;
+                self.changed.push(wallpaper.id.clone());
+            }
         }
         self.save_soon()
     }
@@ -314,12 +325,12 @@ impl Page {
             }
             Message::Look(look) => {
                 if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
-                    return self.change_looks(look, |wallpaper| wallpaper.id == id);
+                    return self.change_looks(|wallpaper| (wallpaper.id == id).then_some(look));
                 }
             }
             Message::LookForAll => {
                 if let Some(look) = self.settings.shown().map(|shown| shown.look) {
-                    return self.change_looks(look, |_| true);
+                    return self.change_looks(|wallpaper| Some(look.for_video(&wallpaper.look)));
                 }
             }
             Message::Graphics(graphics) => {
@@ -512,7 +523,11 @@ mod tests {
         let _ = page.update(Message::Show("two".into()));
         let _ = page.update(Message::Look(gray));
         assert_eq!(grays(&page), [false, true, false]);
+        page.settings.list[2].look.loop_fade = 0.0;
         let _ = page.update(Message::LookForAll);
+        // Whether a video needs a loop fade has nothing to do with the others.
+        assert_eq!(page.settings.list[2].look.loop_fade, 0.0);
+        page.settings.list[2].look.loop_fade = gray.loop_fade;
         assert_eq!(grays(&page), [true; 3]);
     }
 
@@ -584,6 +599,23 @@ mod tests {
         // The same file again is another wallpaper.
         assert_ne!(test.add("My video.mp4").unwrap().id, wallpaper.id);
         assert_eq!(test.wallpapers(), 2);
+    }
+
+    #[test]
+    fn a_video_that_loops_by_itself_gets_no_fade() {
+        let fade = |name: &str, answer: &str| {
+            let program = format!(
+                r#"case "$1" in
+                    --picture) cp "$(dirname "$0")/red.jpg" "$3"; echo moving;;
+                    --seamless) {answer};;
+                esac"#
+            );
+            let test = Test::new(name, &program);
+            test.add("My video.mp4").unwrap().look.loop_fade
+        };
+        assert_eq!(fade("loops", "echo true"), 0.0);
+        assert_eq!(fade("jumps", "echo false"), Look::default().loop_fade);
+        assert_eq!(fade("old-service", "exit 1"), Look::default().loop_fade);
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub struct Look {
     /// Hard edges between the pixels, for pixel art
     pub pixelated: bool,
     pub speed: f32,
+    /// How many seconds the end of a video fades into its start
+    pub loop_fade: f32,
     pub brightness: f32,
     pub contrast: f32,
     pub gamma: f32,
@@ -136,6 +138,7 @@ impl Default for Look {
             mirror: false,
             pixelated: false,
             speed: 1.0,
+            loop_fade: 1.0,
             brightness: 1.0,
             contrast: 1.0,
             gamma: 1.0,
@@ -155,10 +158,19 @@ impl Look {
     pub const PART: RangeInclusive<f32> = 0.0..=1.0;
     pub const ZOOM: RangeInclusive<f32> = 1.0..=4.0;
     pub const SPEED: RangeInclusive<f32> = 0.25..=2.0;
+    pub const LOOP_FADE: RangeInclusive<f32> = 0.0..=3.0;
     /// Brightness, contrast and saturation
     pub const COLOR: RangeInclusive<f32> = 0.0..=2.0;
     pub const GAMMA: RangeInclusive<f32> = 0.5..=2.0;
     pub const WARMTH: RangeInclusive<f32> = -1.0..=1.0;
+
+    /// This look for another video. How that one starts again stays as it is.
+    pub fn for_video(self, other: &Self) -> Self {
+        Self {
+            loop_fade: other.loop_fade,
+            ..self
+        }
+    }
 
     fn clamped(self) -> Self {
         Self {
@@ -166,6 +178,7 @@ impl Look {
             x: within(self.x, Self::PART),
             y: within(self.y, Self::PART),
             speed: within(self.speed, Self::SPEED),
+            loop_fade: within(self.loop_fade, Self::LOOP_FADE),
             brightness: within(self.brightness, Self::COLOR),
             contrast: within(self.contrast, Self::COLOR),
             gamma: within(self.gamma, Self::GAMMA),
@@ -205,11 +218,13 @@ pub struct Wallpaper {
 impl Wallpaper {
     /// A picture that is shown as it is needs no player: COSMIC does that already, for nothing.
     pub fn needs_player(&self) -> bool {
+        let normal = Look::default();
         let still = Look {
-            speed: 1.0,
+            speed: normal.speed,
+            loop_fade: normal.loop_fade,
             ..self.look
         };
-        self.moving || still != Look::default()
+        self.moving || still != normal
     }
 
     /// What COSMIC shows: below a video, and instead of one when it is a picture
@@ -330,7 +345,7 @@ mod tests {
         let mut wallpaper = settings(&["1"]).list.remove(0);
         assert!(wallpaper.needs_player());
         wallpaper.moving = false;
-        wallpaper.look.speed = 2.0; // means nothing for a picture
+        (wallpaper.look.speed, wallpaper.look.loop_fade) = (2.0, 0.0); // mean nothing for a picture
         assert!(!wallpaper.needs_player());
         wallpaper.look.vignette = 0.1;
         assert!(wallpaper.needs_player());

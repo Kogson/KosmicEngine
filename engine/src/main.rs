@@ -40,10 +40,14 @@ fn main() -> Result<()> {
             println!("{}", if moving { "moving" } else { "still" });
             Ok(())
         }
+        ["--seamless", file] => {
+            println!("{}", player::seamless(Path::new(file))?);
+            Ok(())
+        }
         ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --film GIF OUT.webm | --play FILE...]"
+            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --play FILE...]"
         ),
     }
 }

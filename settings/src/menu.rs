@@ -152,6 +152,19 @@ fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
     ];
     if wallpaper.moving {
         picture.push(slide("Speed", Look::SPEED, look.speed, |l, v| l.speed = v));
+        picture.push(hint(
+            slider(
+                "Loop fade",
+                Look::LOOP_FADE,
+                look.loop_fade,
+                match look.loop_fade {
+                    0.0 => "Off".into(),
+                    seconds => format!("{seconds:.1} s"),
+                },
+                set(look, |l, v| l.loop_fade = v),
+            ),
+            "Fades the end into the start. Off is best for videos that loop by themselves",
+        ));
     }
     picture.push(toggle("Mirror", look.mirror, |l, on| l.mirror = on));
     let color = vec![
@@ -195,7 +208,9 @@ fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
             widget::button::text("Use for all").on_press(Message::LookForAll),
             "Gives all wallpapers these options",
         ))
-        .push(widget::button::text("Reset").on_press(Message::Look(Look::default())));
+        .push(
+            widget::button::text("Reset").on_press(Message::Look(Look::default().for_video(&look))),
+        );
     rows(vec![
         beside(vec![group("Picture", picture), group("Color", color)], wide),
         beside(vec![group("Effects", soft), group("Film", film)], wide),
