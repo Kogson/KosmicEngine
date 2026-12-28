@@ -325,12 +325,15 @@ fn graphics(graphics: Graphics, wide: bool) -> Element<'static, Message> {
         ),
     ];
     let more = vec![
-        slider(
-            "Fade",
-            Graphics::FADE,
-            graphics.fade,
-            format!("{:.1} s", graphics.fade),
-            set(graphics, |g, v| g.fade = v),
+        hint(
+            slider(
+                "Change fade",
+                Graphics::FADE,
+                graphics.fade,
+                format!("{:.1} s", graphics.fade),
+                set(graphics, |g, v| g.fade = v),
+            ),
+            "Fades one wallpaper into the next. How a video starts again is the loop fade in its own options",
         ),
         hint(
             option(

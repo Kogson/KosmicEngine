@@ -10,6 +10,7 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
   stay as they are.
 - **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
+- **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
   wallpaper pauses. It can also pause for maximized windows and on battery, show fewer pictures a second, or draw in a
   lower resolution. A picture without effects costs nothing.
@@ -48,6 +49,24 @@ wallpaper only plays behind it.
 
 This asks for your password, because the login screen belongs to the system. After an update, switch it off and on again.
 Without the window, `sudo /usr/local/lib/kosmicengine/login-screen.sh --remove` undoes it.
+
+### Smoother videos with an AI
+
+An AI can draw the pictures between those of a video, as many as your screen can show. That happens once and makes a copy,
+so playing it needs no AI, and you can go back to the original at any time. It is not included, because it needs a graphics
+card with Vulkan and some patience: about 10 minutes for a video of 8 seconds on an RTX 4070 SUPER, longer on others.
+
+The AI is [RIFE](https://github.com/TNTwise/rife-ncnn-vulkan). Its download has 825 MB, but only 21 MB of that stay:
+
+```sh
+curl -LO https://github.com/TNTwise/rife-ncnn-vulkan/releases/download/20250112/ubuntu.zip
+unzip ubuntu.zip ubuntu/LICENSE ubuntu/rife-ncnn-vulkan 'ubuntu/rife-v4.18/*'
+mv ubuntu ~/.local/share/kosmicengine/rife
+rm ubuntu.zip
+```
+
+Open KosmicEngine again, and every video has a "Make smoother" button. To remove the AI, delete that `rife` folder. The
+copies you made stay.
 
 ## Remove
 
