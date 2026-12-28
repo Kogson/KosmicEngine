@@ -22,50 +22,183 @@ use gst::prelude::*;
 use gst_gl::prelude::*;
 use gst_gl_wayland::GLDisplayWayland;
 use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+use kosmicengine::{Fit, Graphics, Look, Wallpaper};
 use wayland_client::{Connection, Proxy};
 
 use crate::screen::Target;
 
-/// Cuts the video to the shape of the screen and makes it as see-through as asked.
-const SHADER: &str = "
+/// The start of every shader
+const HEAD: &str = "
 #ifdef GL_ES
-precision mediump float;
+precision highp float;
 #endif
 varying vec2 v_texcoord;
 uniform sampler2D tex;
-uniform float fade;
-uniform float cx;
-uniform float cy;
+";
+
+/// Picks the seen part, changes its colors and makes it as see-through as asked. `glshader` sets `time` itself, and would
+/// also set `width` and `height`.
+const SHADER: &str = "
+uniform float fade, time;
+uniform float seen_x, seen_y, x, y, pixels_x, pixels_y;
+uniform float mirror, pixelated;
+uniform float brightness, contrast, gamma, saturation, hue, warmth;
+uniform float sharpness, vignette, grain;
+vec3 at(vec2 place) { return texture2D(tex, place).rgb; }
 void main() {
-    vec2 c = (v_texcoord - 0.5) * vec2(cx, cy) + 0.5;
-    gl_FragColor = vec4(texture2D(tex, c).rgb, 1.0) * fade;
+    vec2 seen = vec2(seen_x, seen_y), size = vec2(pixels_x, pixels_y);
+    vec2 place = v_texcoord * seen + vec2(x, y) * (1.0 - seen);
+    bool outside = any(lessThan(place, vec2(0.0))) || any(greaterThan(place, vec2(1.0)));
+    if (mirror > 0.5) place.x = 1.0 - place.x;
+    if (pixelated > 0.5) place = (floor(place * size) + 0.5) / size;
+    vec3 color = at(place);
+    if (sharpness > 0.0) {
+        vec2 right = vec2(1.0 / pixels_x, 0.0), down = vec2(0.0, 1.0 / pixels_y);
+        vec3 around = at(place + right) + at(place - right) + at(place + down) + at(place - down);
+        color += (color * 4.0 - around) * sharpness;
+    }
+    color = (color * brightness - 0.5) * contrast + 0.5;
+    color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / gamma));
+    color = mix(vec3(dot(color, vec3(0.2126, 0.7152, 0.0722))), color, saturation);
+    if (hue > 0.0) {
+        // Around the line of all grays
+        float turn = hue * 6.2831853;
+        vec3 gray = vec3(0.57735027);
+        color = color * cos(turn) + cross(gray, color) * sin(turn) + gray * dot(gray, color) * (1.0 - cos(turn));
+    }
+    color *= vec3(1.0 + 0.3 * warmth, 1.0, 1.0 - 0.3 * warmth);
+    vec2 middle = v_texcoord - 0.5;
+    color *= 1.0 - vignette * smoothstep(0.1, 0.5, dot(middle, middle));
+    if (grain > 0.0) {
+        vec3 noise = fract((gl_FragCoord.xyx + fract(time) * 61.0) * 0.1031);
+        noise += dot(noise, noise.yzx + 33.33);
+        color += (fract((noise.x + noise.y) * noise.z) - 0.5) * 0.3 * grain;
+    }
+    if (outside) color = vec3(0.0);
+    gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0) * fade;
 }";
 
-/// The part of the video that is seen, as a fraction of its width and height: it fills the screen, the rest is cut off.
-pub fn crop(video: (u32, u32), screen: (u32, u32)) -> (f32, f32) {
-    let shape = |(width, height): (u32, u32)| f64::from(width.max(1)) / f64::from(height.max(1));
-    let (video, screen) = (shape(video), shape(screen));
-    (
-        (screen / video).min(1.0) as f32,
-        (video / screen).min(1.0) as f32,
-    )
+/// Makes it smaller without losing small bright things like stars, which would flicker.
+const SHRINK: &str = "
+uniform float step_x, step_y;
+void main() {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 16; i++) {
+        vec2 place = vec2(mod(float(i), 4.0), floor(float(i) / 4.0)) - 1.5;
+        sum += texture2D(tex, v_texcoord + place * vec2(step_x, step_y)).rgb;
+    }
+    gl_FragColor = vec4(sum / 16.0, 1.0);
+}";
+
+/// Blurs in one direction.
+const BLUR: &str = "
+uniform float step_x, step_y;
+void main() {
+    vec3 sum = vec3(0.0);
+    float all = 0.0;
+    for (int i = -12; i <= 12; i++) {
+        float far = float(i) / 4.0; // the outermost ones are 3 standard deviations away
+        float weight = exp(-0.5 * far * far);
+        sum += texture2D(tex, v_texcoord + float(i) * vec2(step_x, step_y)).rgb * weight;
+        all += weight;
+    }
+    gl_FragColor = vec4(sum / all, 1.0);
+}";
+/// How far the strongest blur reaches, as a part of the picture's height
+const BLUR_REACH: f32 = 0.06;
+/// The blur is made in a picture this much smaller than the screen.
+const BLUR_SHRINKS: u32 = 4;
+
+/// The part of the video that is seen, as a fraction of its width and height. More than 1 leaves a gap next to it.
+fn seen(video: (u32, u32), screen: (u32, u32), look: &Look) -> (f32, f32) {
+    let shape = |(width, height): (u32, u32)| width.max(1) as f32 / height.max(1) as f32;
+    let wider = shape(screen) / shape(video);
+    let (width, height) = match look.fit {
+        Fit::Fill => (wider.min(1.0), wider.recip().min(1.0)),
+        Fit::Whole => (wider.max(1.0), wider.recip().max(1.0)),
+        Fit::Stretch => (1.0, 1.0),
+    };
+    (width / look.zoom, height / look.zoom)
 }
 
-/// What the shader of one screen needs to know.
-struct Look {
+/// What the shaders of one screen need to know.
+struct Paint {
     shader: gst::Element,
-    crop: (f32, f32),
+    /// Shrinks it, and blurs it to the side and downwards. Empty without a blur.
+    blur: Vec<gst::Element>,
+    /// With square pixels
+    video: (u32, u32),
+    /// The pixels that the last shader gets
+    pixels: (u32, u32),
+    screen: (u32, u32),
+    look: Look,
     fade: f32,
 }
 
-impl Look {
+impl Paint {
     fn set(&self) {
+        let look = &self.look;
+        let (seen_x, seen_y) = seen(self.video, self.screen, look);
+        let on = |on: bool| if on { 1.0_f32 } else { 0.0 };
         let uniforms = gst::Structure::builder("uniforms")
             .field("fade", self.fade)
-            .field("cx", self.crop.0)
-            .field("cy", self.crop.1)
+            .field("seen_x", seen_x)
+            .field("seen_y", seen_y)
+            .field("x", look.x)
+            .field("y", look.y)
+            .field("pixels_x", self.pixels.0 as f32)
+            .field("pixels_y", self.pixels.1 as f32)
+            .field("mirror", on(look.mirror))
+            .field("pixelated", on(look.pixelated))
+            .field("brightness", look.brightness)
+            .field("contrast", look.contrast)
+            .field("gamma", look.gamma)
+            .field("saturation", look.saturation)
+            .field("hue", look.hue)
+            .field("warmth", look.warmth)
+            .field("sharpness", look.sharpness)
+            .field("vignette", look.vignette)
+            .field("grain", look.grain)
             .build();
         self.shader.set_property("uniforms", uniforms);
+
+        let down = look.blur * BLUR_REACH / 12.0;
+        let side = down * self.video.1 as f32 / self.video.0 as f32;
+        // A quarter of a pixel in the smaller picture
+        let small = |pixels: u32| 0.25 / pixels as f32;
+        let steps = [
+            (small(self.pixels.0), small(self.pixels.1)),
+            (side, 0.0),
+            (0.0, down),
+        ];
+        for (shader, (step_x, step_y)) in self.blur.iter().zip(steps) {
+            let uniforms = gst::Structure::builder("uniforms")
+                .field("step_x", step_x)
+                .field("step_y", step_y)
+                .build();
+            shader.set_property("uniforms", uniforms);
+        }
+    }
+}
+
+/// Whether the graphics card's decoders may be used. GStreamer takes the one with the highest rank.
+pub fn decode_with(processor: bool, ranks: &mut Vec<(gst::ElementFactory, gst::Rank)>) {
+    if !processor {
+        for (decoder, rank) in ranks.drain(..) {
+            decoder.set_rank(rank);
+        }
+    } else if ranks.is_empty() {
+        let decoders = gst::ElementFactory::factories_with_type(
+            gst::ElementFactoryType::DECODER,
+            gst::Rank::MARGINAL,
+        );
+        for decoder in decoders {
+            let class = decoder.metadata(gst::ELEMENT_METADATA_KLASS);
+            if class.is_some_and(|class| class.contains("Hardware")) {
+                ranks.push((decoder.clone(), decoder.rank()));
+                decoder.set_rank(gst::Rank::NONE);
+            }
+        }
     }
 }
 
@@ -109,7 +242,11 @@ fn never_wait(sink: &gst::Element) -> Result<()> {
 /// Sharing one decoder with a `tee` takes twice as much of the processor anyway.
 pub struct Player {
     pipeline: gst::Pipeline,
-    look: Arc<Mutex<Look>>,
+    paint: Arc<Mutex<Paint>>,
+    /// Lets fewer pictures through
+    limit: gst::Element,
+    /// A picture only moves while it fades.
+    still: bool,
     failed: Arc<AtomicBool>,
     looping: Option<JoinHandle<()>>,
 }
@@ -117,13 +254,15 @@ pub struct Player {
 impl Player {
     /// Starts it see-through, `fade` brings it in. `bell` rings if it breaks later on.
     pub fn start(
-        file: &Path,
+        wallpaper: &Wallpaper,
+        graphics: &Graphics,
+        from: gst::ClockTime,
         target: &Target,
         display: &GLDisplayWayland,
         bell: UnixStream,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::new();
-        let (look, sink) = fill(&pipeline, file, target)?;
+        let (paint, limit, sink) = fill(&pipeline, wallpaper, graphics, target)?;
 
         let bus = pipeline.bus().context("The pipeline has no bus")?;
         let display = display.clone();
@@ -144,13 +283,16 @@ impl Player {
         let failed = Arc::new(AtomicBool::new(false));
         let mut player = Self {
             pipeline,
-            look,
+            paint,
+            limit,
+            still: !wallpaper.moving,
             failed,
             looping: None,
         };
         wait_for_picture(&player.pipeline, &bus)?;
         never_wait(&sink)?;
-        repeat(&player.pipeline, gst::SeekFlags::FLUSH)
+        player
+            .go_to(from)
             .map_err(|_| anyhow!("It can't be played in a loop"))?;
         player.looping = Some(player.keep_going(bus, bell));
         player.pipeline.set_state(gst::State::Playing)?;
@@ -159,13 +301,16 @@ impl Player {
 
     fn keep_going(&self, bus: gst::Bus, mut bell: UnixStream) -> JoinHandle<()> {
         let (pipeline, failed) = (self.pipeline.clone(), self.failed.clone());
+        let paint = self.paint.clone();
+        let repeat = move |flags| {
+            let speed = paint.lock().unwrap().look.speed;
+            seek(&pipeline, flags, gst::ClockTime::ZERO, speed)
+        };
         std::thread::spawn(move || {
             for message in bus.iter_timed(gst::ClockTime::NONE) {
                 let again = match message.view() {
-                    gst::MessageView::SegmentDone(_) => {
-                        repeat(&pipeline, gst::SeekFlags::empty()).is_ok()
-                    }
-                    gst::MessageView::Eos(_) => repeat(&pipeline, gst::SeekFlags::FLUSH).is_ok(),
+                    gst::MessageView::SegmentDone(_) => repeat(gst::SeekFlags::empty()).is_ok(),
+                    gst::MessageView::Eos(_) => repeat(gst::SeekFlags::FLUSH).is_ok(),
                     gst::MessageView::Error(err) => {
                         eprintln!("The wallpaper stopped: {}", err.error());
                         false
@@ -187,7 +332,7 @@ impl Player {
     }
 
     pub fn pause(&self, on: bool) {
-        let state = if on {
+        let state = if on || self.still {
             gst::State::Paused
         } else {
             gst::State::Playing
@@ -197,9 +342,50 @@ impl Player {
 
     /// 0 is see-through, 1 hides what is behind it
     pub fn fade(&self, visible: f32) {
-        let mut look = self.look.lock().unwrap();
-        look.fade = visible;
-        look.set();
+        let mut paint = self.paint.lock().unwrap();
+        paint.fade = visible;
+        paint.set();
+    }
+
+    /// The fade is over.
+    pub fn settle(&self) {
+        self.fade(1.0);
+        if self.still {
+            self.pause(true);
+            let _ = self.go_to(gst::ClockTime::ZERO);
+        }
+    }
+
+    /// Changes what can change while it plays. For the rest, see [`Player::fits`].
+    pub fn change(&self, look: &Look, graphics: &Graphics) {
+        self.limit.set_property("max-rate", most(graphics));
+        let mut paint = self.paint.lock().unwrap();
+        let faster = paint.look.speed != look.speed;
+        let other = paint.look != *look;
+        paint.look = *look;
+        paint.set();
+        drop(paint);
+        // One that stands still only draws again when it is sent somewhere.
+        let stands = self.pipeline.current_state() != gst::State::Playing;
+        if faster || (other && stands) {
+            let _ = self.go_to(self.position());
+        }
+    }
+
+    /// Whether [`Player::change`] is enough to go from one look to the other
+    pub fn fits(old: (&Look, &Graphics), new: (&Look, &Graphics)) -> bool {
+        (old.0.blur > 0.0) == (new.0.blur > 0.0)
+            && old.1.resolution == new.1.resolution
+            && old.1.processor == new.1.processor
+    }
+
+    pub fn position(&self) -> gst::ClockTime {
+        self.pipeline.query_position().unwrap_or_default()
+    }
+
+    fn go_to(&self, position: gst::ClockTime) -> Result<(), gst::glib::BoolError> {
+        let speed = self.paint.lock().unwrap().look.speed;
+        seek(&self.pipeline, gst::SeekFlags::FLUSH, position, speed)
     }
 }
 
@@ -215,16 +401,28 @@ impl Drop for Player {
     }
 }
 
-/// From the start. With SEGMENT, GStreamer says when the video is over instead of stopping, so it goes on without a gap.
-fn repeat(pipeline: &gst::Pipeline, flags: gst::SeekFlags) -> Result<(), gst::glib::BoolError> {
+/// With SEGMENT, GStreamer says when the video is over instead of stopping, so it goes on without a gap.
+fn seek(
+    pipeline: &gst::Pipeline,
+    flags: gst::SeekFlags,
+    position: gst::ClockTime,
+    speed: f32,
+) -> Result<(), gst::glib::BoolError> {
     pipeline.seek(
-        1.0,
+        speed.into(),
         flags | gst::SeekFlags::SEGMENT,
         gst::SeekType::Set,
-        gst::ClockTime::ZERO,
+        position,
         gst::SeekType::None,
         gst::ClockTime::NONE,
     )
+}
+
+fn most(graphics: &Graphics) -> i32 {
+    match graphics.fps {
+        Graphics::MOST_FPS.. => i32::MAX,
+        fps => fps as i32,
+    }
 }
 
 /// Saves one picture of a wallpaper, from a quarter into it if it is a video. Tells whether it moves.
@@ -388,39 +586,79 @@ fn join(source: &gst::Element, to: gst::Pad) {
 /// From the file to the screen
 fn fill(
     pipeline: &gst::Pipeline,
-    file: &Path,
+    wallpaper: &Wallpaper,
+    graphics: &Graphics,
     target: &Target,
-) -> Result<(Arc<Mutex<Look>>, gst::Element)> {
-    let source = source(file)?;
+) -> Result<(Arc<Mutex<Paint>>, gst::Element, gst::Element)> {
+    let source = source(Path::new(&wallpaper.file))?;
     let make = |name: &str| gst::ElementFactory::make(name).build();
-    let (upload, convert) = (make("glupload")?, make("glcolorconvert")?);
-    let shader = make("glshader")?;
-    shader.set_property("fragment", SHADER);
+    let mut chain = Vec::new();
+    if !wallpaper.moving {
+        chain.push(make("imagefreeze")?);
+        chain.push(only("video/x-raw(ANY), framerate=60/1")?);
+    }
+    let limit = make("videorate")?;
+    limit.set_property("drop-only", true);
+    limit.set_property("max-rate", most(graphics));
+    let upload = make("glupload")?;
+    chain.extend([limit.clone(), upload.clone(), make("glcolorconvert")?]);
+
+    let draw = |code: &str, (width, height): (u32, u32)| -> Result<[gst::Element; 2]> {
+        let shader = make("glshader")?;
+        shader.set_property("fragment", format!("{HEAD}{code}"));
+        let size = only(&format!(
+            "video/x-raw(memory:GLMemory), format=RGBA, width={width}, height={height}, pixel-aspect-ratio=1/1"
+        ))?;
+        Ok([shader, size])
+    };
+    let (width, height) = target.size;
+    let part = |pixels: u32| ((pixels as f32 * graphics.resolution) as u32).max(1);
+    let size = (part(width), part(height));
+    let smaller = |pixels: u32| (pixels / BLUR_SHRINKS).max(1);
+    let small = (smaller(size.0), smaller(size.1));
+    let mut blur = Vec::new();
+    if wallpaper.look.blur > 0.0 {
+        for code in [SHRINK, BLUR, BLUR] {
+            let [shader, size] = draw(code, small)?;
+            blur.push(shader.clone());
+            chain.extend([shader, size]);
+        }
+    }
+    let [shader, size] = draw(SHADER, size)?;
+    chain.extend([shader.clone(), size]);
     let sink = make("glimagesinkelement")?;
     sink.set_property("ignore-alpha", false);
     sink.set_property("force-aspect-ratio", false); // the shader fits it already
-    pipeline.add_many([&source, &upload, &convert, &shader, &sink])?;
-    gst::Element::link_many([&upload, &convert, &shader, &sink])?;
-    let entry = upload.static_pad("sink").context("glupload has no sink")?;
-    join(&source, entry.clone());
+    chain.push(sink.clone());
+    pipeline.add(&source)?;
+    pipeline.add_many(&chain)?;
+    gst::Element::link_many(&chain)?;
+    join(
+        &source,
+        chain[0].static_pad("sink").context("There is no way in")?,
+    );
 
     // shortcut: a scaled screen gets as many pixels as its size in the units of the desktop, so 4K at 200 % looks like
     // 1080p. Draw with an own EGL surface instead of glimagesink's when people ask for more.
     let overlay = (sink.dynamic_cast_ref::<gst_video::VideoOverlay>())
         .context("glimagesink can't draw into the desktop")?;
-    let (width, height) = target.size;
     // SAFETY: the surface belongs to the connection that GStreamer gets, and `Screen` keeps it until the player is gone.
     unsafe { overlay.set_window_handle(target.surface.id().as_ptr() as usize) };
     overlay.set_render_rectangle(0, 0, width as i32, height as i32)?;
 
-    let look = Arc::new(Mutex::new(Look {
-        shader: shader.clone(),
-        crop: (1.0, 1.0),
+    let paint = Arc::new(Mutex::new(Paint {
+        shader,
+        blur,
+        video: target.size,
+        pixels: small,
+        screen: target.size,
+        look: wallpaper.look,
         fade: 0.0,
     }));
-    look.lock().unwrap().set();
+    paint.lock().unwrap().set();
     // The size of the video is only known once it runs.
-    let (known, screen) = (look.clone(), target.size);
+    let known = paint.clone();
+    let entry = upload.static_pad("sink").context("glupload has no sink")?;
     entry.connect_caps_notify(move |pad| {
         let Some(caps) = pad.current_caps() else {
             return;
@@ -434,11 +672,21 @@ fn fill(
         let stretch = (caps.get::<gst::Fraction>("pixel-aspect-ratio")).map_or(1.0, |ratio| {
             f64::from(ratio.numer()) / f64::from(ratio.denom())
         });
-        let mut look = known.lock().unwrap();
-        look.crop = crop(((f64::from(width) * stretch) as u32, height as u32), screen);
-        look.set();
+        let mut paint = known.lock().unwrap();
+        paint.video = ((f64::from(width) * stretch) as u32, height as u32);
+        if paint.blur.is_empty() {
+            paint.pixels = (width as u32, height as u32);
+        }
+        paint.set();
     });
-    Ok((look, sink))
+    Ok((paint, limit, sink))
+}
+
+/// Lets only this kind of picture through, so the ones before it have to make it.
+fn only(caps: &str) -> Result<gst::Element> {
+    Ok(gst::ElementFactory::make("capsfilter")
+        .property("caps", caps.parse::<gst::Caps>()?)
+        .build()?)
 }
 
 #[cfg(test)]
@@ -446,10 +694,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fills_the_screen_and_cuts_off_the_rest() {
-        assert_eq!(crop((2560, 1440), (2560, 1440)), (1.0, 1.0));
-        assert_eq!(crop((3440, 1440), (2560, 1440)), (2560.0 / 3440.0, 1.0)); // too wide
-        assert_eq!(crop((1080, 1920), (1920, 1080)), (1.0, 0.31640625)); // a phone video
+    fn fills_the_screen_or_shows_the_whole_picture() {
+        let look = Look::default();
+        let whole = Look {
+            fit: Fit::Whole,
+            ..look
+        };
+        let (screen, phone) = ((1920, 1080), (1080, 1920));
+        assert_eq!(seen(screen, screen, &look), (1.0, 1.0));
+        assert_eq!(seen(phone, screen, &look), (1.0, 0.31640625));
+        assert_eq!(seen(phone, screen, &whole), (3.1604939, 1.0));
+        assert_eq!(seen((4000, 1000), (2000, 1000), &look), (0.5, 1.0)); // too wide
+        assert_eq!(seen((4000, 1000), (2000, 1000), &whole), (1.0, 2.0));
+        let near = Look {
+            fit: Fit::Stretch,
+            zoom: 2.0,
+            ..look
+        };
+        assert_eq!(seen(phone, screen, &near), (0.5, 0.5));
     }
 
     #[test]

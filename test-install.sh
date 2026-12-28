@@ -42,21 +42,21 @@ mkdir -p "$(dirname "$minutes")" "$(dirname "$video")"; echo 15 >"$minutes"; ech
 install
 is "an update keeps the wallpapers and the timer" "$(cat "$video" "$minutes" | tr '\n' ' ')" "film 15 "
 remove
-is "stopped first, then the old look" "$(grep -A1 'disable --now kosmicengine' "$HOME/log" | tail -1)" "service --restore"
+is "stopped first, then the old wallpaper" "$(grep -A1 'disable --now kosmicengine' "$HOME/log" | tail -1)" "service --restore"
 is "only the wallpapers and settings stay" "$(left)" ".config/cosmic/io.github.kogson.KosmicEngine/v1/minutes .local/share/kosmicengine/wallpapers/1/wallpaper.mp4 "
 is "and it says where" "$(grep -c "$app/wallpapers" "$HOME/out")" "1"
 new_home; install; remove
 is "nothing left without wallpapers" "$(left)$(ls "$share/kosmicengine" 2>/dev/null)" ""
 
-new_home; install; mkdir "$app/wallpapers"; touch "$app/wallpapers/before.ron" # the look from before
+new_home; install; mkdir "$app/wallpapers"; touch "$app/wallpapers/before.ron" # the wallpaper from before
 printf '#!/bin/sh\nexit 1\n' >"$app/kosmicengine"
-if "$app/remove.sh" >"$HOME/out" 2>&1; then echo "removed without the old look"; exit 1; fi
+if "$app/remove.sh" >"$HOME/out" 2>&1; then echo "removed without the old wallpaper"; exit 1; fi
 is "and it says so" "$(grep -c 'nothing was removed' "$HOME/out")" "1"
-is "a look that can't be brought back removes nothing" "$(entries)$(ls "$app" "$units" | grep -c kosmicengine)" "KosmicEngine 4"
+is "a wallpaper that can't be brought back removes nothing" "$(entries)$(ls "$app" "$units" | grep -c kosmicengine)" "KosmicEngine 4"
 rm "$app/kosmicengine" "$app/wallpapers/before.ron"; remove
 is "removing goes on where it stopped" "$(left)" ""
 new_home; install; printf '#!/bin/sh\nexit 127\n' >"$app/kosmicengine"; remove
-is "without a look to lose, one that never ran can go" "$(left)" ""
+is "without a wallpaper to lose, one that never ran can go" "$(left)" ""
 
 new_home; packages gstreamer1.0-libav
 if "$repo/install.sh" >"$work/out" 2>&1; then echo "missing video packages accepted"; exit 1; fi

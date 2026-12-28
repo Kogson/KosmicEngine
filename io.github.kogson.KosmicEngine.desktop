@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=KosmicEngine
-Comment=Animated wallpapers that each bring a theme in their colors
+Comment=Videos, gifs and pictures as wallpapers that take turns
 Exec=@DIR@/kosmicengine-settings
 Icon=io.github.kogson.KosmicEngine
 Categories=Settings;DesktopSettings;
-Keywords=wallpaper;background;video;gif;live;theme;
+Keywords=wallpaper;background;video;gif;live;
 StartupWMClass=io.github.kogson.KosmicEngine

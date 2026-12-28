@@ -2,14 +2,20 @@
 
 //! What the wallpaper service and its settings share.
 
-pub mod look;
+pub mod background;
 
-use std::path::PathBuf;
+use std::{
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+};
 
 use cosmic_config::{CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG: &str = "io.github.kogson.KosmicEngine";
+
+/// What COSMIC can show itself. Of everything else it gets the picture that the service took.
+const PICTURES: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 #[derive(Debug, Clone, PartialEq, CosmicConfigEntry)]
 #[version = 1]
@@ -20,6 +26,7 @@ pub struct Settings {
     pub list: Vec<Wallpaper>,
     /// The `id` of the one that is shown. The app and the service both change it.
     pub current: String,
+    pub graphics: Graphics,
 }
 
 impl Default for Settings {
@@ -29,11 +36,157 @@ impl Default for Settings {
             minutes: 30,
             list: Vec::new(),
             current: String::new(),
+            graphics: Graphics::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What counts for all wallpapers
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Graphics {
+    /// The most pictures in a second. `MOST_FPS` is no limit.
+    pub fps: u32,
+    /// How many of the screen's pixels are drawn in each direction
+    pub resolution: f32,
+    /// How many seconds one wallpaper fades into the next
+    pub fade: f32,
+    /// Decode with the processor and not with the graphics card
+    pub processor: bool,
+    pub pause_fullscreen: bool,
+    pub pause_maximized: bool,
+    pub pause_battery: bool,
+}
+
+impl Default for Graphics {
+    fn default() -> Self {
+        Self {
+            fps: Self::MOST_FPS,
+            resolution: 1.0,
+            fade: 1.0,
+            processor: false,
+            pause_fullscreen: true,
+            pause_maximized: false,
+            pause_battery: false,
+        }
+    }
+}
+
+impl Graphics {
+    pub const MOST_FPS: u32 = 120;
+    pub const FPS: RangeInclusive<u32> = 5..=Self::MOST_FPS;
+    pub const RESOLUTION: RangeInclusive<f32> = 0.25..=1.0;
+    pub const FADE: RangeInclusive<f32> = 0.0..=5.0;
+
+    fn clamped(self) -> Self {
+        Self {
+            fps: self.fps.clamp(*Self::FPS.start(), *Self::FPS.end()),
+            resolution: within(self.resolution, Self::RESOLUTION),
+            fade: within(self.fade, Self::FADE),
+            ..self
+        }
+    }
+}
+
+/// How a wallpaper fills the screen
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Fit {
+    /// Without gaps, the rest is cut off
+    #[default]
+    Fill,
+    /// All of it, with black next to it
+    Whole,
+    Stretch,
+}
+
+/// How one wallpaper is shown. The default changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub fit: Fit,
+    pub zoom: f32,
+    /// Which part is seen: 0 is the left and the upper edge, 1 the right and the lower one
+    pub x: f32,
+    pub y: f32,
+    pub mirror: bool,
+    /// Hard edges between the pixels, for pixel art
+    pub pixelated: bool,
+    pub speed: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub gamma: f32,
+    pub saturation: f32,
+    /// In turns around the color wheel
+    pub hue: f32,
+    /// Below 0 is colder
+    pub warmth: f32,
+    pub blur: f32,
+    pub sharpness: f32,
+    pub vignette: f32,
+    pub grain: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            fit: Fit::Fill,
+            zoom: 1.0,
+            x: 0.5,
+            y: 0.5,
+            mirror: false,
+            pixelated: false,
+            speed: 1.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
+            saturation: 1.0,
+            hue: 0.0,
+            warmth: 0.0,
+            blur: 0.0,
+            sharpness: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+        }
+    }
+}
+
+impl Look {
+    /// From nothing to everything
+    pub const PART: RangeInclusive<f32> = 0.0..=1.0;
+    pub const ZOOM: RangeInclusive<f32> = 1.0..=4.0;
+    pub const SPEED: RangeInclusive<f32> = 0.25..=2.0;
+    /// Brightness, contrast and saturation
+    pub const COLOR: RangeInclusive<f32> = 0.0..=2.0;
+    pub const GAMMA: RangeInclusive<f32> = 0.5..=2.0;
+    pub const WARMTH: RangeInclusive<f32> = -1.0..=1.0;
+
+    fn clamped(self) -> Self {
+        Self {
+            zoom: within(self.zoom, Self::ZOOM),
+            x: within(self.x, Self::PART),
+            y: within(self.y, Self::PART),
+            speed: within(self.speed, Self::SPEED),
+            brightness: within(self.brightness, Self::COLOR),
+            contrast: within(self.contrast, Self::COLOR),
+            gamma: within(self.gamma, Self::GAMMA),
+            saturation: within(self.saturation, Self::COLOR),
+            hue: within(self.hue, Self::PART),
+            warmth: within(self.warmth, Self::WARMTH),
+            blur: within(self.blur, Self::PART),
+            sharpness: within(self.sharpness, Self::PART),
+            vignette: within(self.vignette, Self::PART),
+            grain: within(self.grain, Self::PART),
+            ..self
+        }
+    }
+}
+
+/// Also for what is not a number at all
+fn within(value: f32, range: RangeInclusive<f32>) -> f32 {
+    value.max(*range.start()).min(*range.end())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wallpaper {
     /// Also the name of its folder
     pub id: String,
@@ -42,11 +195,45 @@ pub struct Wallpaper {
     pub file: String,
     /// A video or an animated picture. Everything else is shown by COSMIC itself.
     pub moving: bool,
+    /// This and `light` were for themes. Nothing uses them, but older versions can't read a list without them.
     pub color: [f32; 3],
     pub light: bool,
+    #[serde(default)]
+    pub look: Look,
+}
+
+impl Wallpaper {
+    /// A picture that is shown as it is needs no player: COSMIC does that already, for nothing.
+    pub fn needs_player(&self) -> bool {
+        let still = Look {
+            speed: 1.0,
+            ..self.look
+        };
+        self.moving || still != Look::default()
+    }
+
+    /// What COSMIC shows: below a video, and instead of one when it is a picture
+    pub fn picture(&self) -> PathBuf {
+        let file = Path::new(&self.file);
+        let ending = file.extension().unwrap_or_default();
+        if !self.moving && PICTURES.iter().any(|picture| ending == *picture) {
+            file.into()
+        } else {
+            file.with_file_name("picture.jpg")
+        }
+    }
 }
 
 impl Settings {
+    /// The settings are files that anyone can write into, and the player can't handle every number.
+    pub fn clamped(mut self) -> Self {
+        self.graphics = self.graphics.clamped();
+        for wallpaper in &mut self.list {
+            wallpaper.look = wallpaper.look.clamped();
+        }
+        self
+    }
+
     /// The one that `current` means. Nothing was chosen yet, or it is gone: the first one.
     pub fn shown(&self) -> Option<&Wallpaper> {
         let current = (self.list.iter()).find(|wallpaper| wallpaper.id == self.current);
@@ -68,7 +255,7 @@ fn home(variable: &str, otherwise: &str) -> PathBuf {
     }
 }
 
-/// The wallpapers, each in a folder of its own, and the look from before.
+/// The wallpapers, each in a folder of its own, and COSMIC's own from before.
 pub fn folder() -> PathBuf {
     home("XDG_DATA_HOME", ".local/share").join("kosmicengine/wallpapers")
 }
@@ -91,11 +278,8 @@ mod tests {
         let list = (ids.iter())
             .map(|id| Wallpaper {
                 id: id.to_string(),
-                name: String::new(),
-                file: String::new(),
                 moving: true,
-                color: [0.0; 3],
-                light: false,
+                ..Wallpaper::default()
             })
             .collect();
         Settings {
@@ -118,7 +302,63 @@ mod tests {
         for text in [old, &new] {
             let list: Vec<Wallpaper> = ron::from_str(text).unwrap();
             assert_eq!((list[0].id.as_str(), list[0].moving), ("1", true));
+            assert_eq!(list[0].look, Look::default());
         }
+        let look: Look = ron::from_str("(blur: 0.5, later: 1)").unwrap();
+        assert_eq!((look.blur, look.zoom), (0.5, 1.0));
+        let graphics: Graphics = ron::from_str("(fps: 30)").unwrap();
+        assert_eq!((graphics.fps, graphics.pause_fullscreen), (30, true));
+    }
+
+    #[test]
+    fn strange_numbers_are_put_right() {
+        let mut strange = settings(&["1"]);
+        strange.list[0].look = ron::from_str("(speed: 0.0, zoom: NaN, hue: inf)").unwrap();
+        strange.graphics = ron::from_str("(fps: 0, resolution: -1.0, fade: 1e30)").unwrap();
+        let settings = strange.clamped();
+        let look = settings.list[0].look;
+        assert_eq!((look.speed, look.zoom, look.hue), (0.25, 1.0, 1.0));
+        let graphics = settings.graphics;
+        assert_eq!(
+            (graphics.fps, graphics.resolution, graphics.fade),
+            (5, 0.25, 5.0)
+        );
+    }
+
+    #[test]
+    fn only_changed_pictures_need_a_player() {
+        let mut wallpaper = settings(&["1"]).list.remove(0);
+        assert!(wallpaper.needs_player());
+        wallpaper.moving = false;
+        wallpaper.look.speed = 2.0; // means nothing for a picture
+        assert!(!wallpaper.needs_player());
+        wallpaper.look.vignette = 0.1;
+        assert!(wallpaper.needs_player());
+    }
+
+    #[test]
+    fn cosmic_gets_a_picture_it_can_show() {
+        let picture = |file: &str, moving| {
+            let mut wallpaper = settings(&["1"]).list.remove(0);
+            (wallpaper.file, wallpaper.moving) = (file.into(), moving);
+            wallpaper.picture()
+        };
+        assert_eq!(
+            picture("/1/wallpaper.png", false),
+            Path::new("/1/wallpaper.png")
+        );
+        assert_eq!(
+            picture("/1/wallpaper.webp", true),
+            Path::new("/1/picture.jpg")
+        );
+        assert_eq!(
+            picture("/1/wallpaper.mp4", true),
+            Path::new("/1/picture.jpg")
+        );
+        assert_eq!(
+            picture("/1/wallpaper.webm", false),
+            Path::new("/1/picture.jpg")
+        );
     }
 
     #[test]

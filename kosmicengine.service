@@ -1,5 +1,5 @@
 [Unit]
-Description=Changes the wallpaper and its theme (KosmicEngine)
+Description=Shows and changes the wallpaper (KosmicEngine)
 PartOf=graphical-session.target
 After=graphical-session.target
 # Other desktops start this target too.

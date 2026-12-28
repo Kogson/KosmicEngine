@@ -1,15 +1,16 @@
 # KosmicEngine
 
 A free and open source wallpaper engine for the [COSMIC](https://system76.com/cosmic) desktop. Videos, gifs and pictures
-take turns behind your windows, and each one brings a theme in its colors: windows, bar, buttons and outlines change with
-the wallpaper.
+take turns behind your windows. It only changes the wallpaper: your theme, colors and bar stay as they are.
 
-- **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures. The theme is made from the colors of the wallpaper. You can
-  pick another main color, or light instead of dark.
-- **Change every** 1 minute to 4 hours, or right away with "Next now".
+- **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
+- **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want.
+- **Every wallpaper has its own look:** fit, zoom, position, speed, mirror, brightness, contrast, gamma, saturation, hue,
+  warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
-  wallpaper pauses.
-- **Your own look comes back** when you switch it off or remove it.
+  wallpaper pauses. It can also pause for maximized windows and on battery, show fewer pictures a second, or draw in a
+  lower resolution. A picture without effects costs nothing.
+- **Your own wallpaper comes back** when you switch it off or remove it.
 
 > [!NOTE]
 > This is an early version. It only works in COSMIC, and so far it has been tested on one PC (Pop!_OS 24.04 with Nvidia
@@ -62,8 +63,8 @@ The wallpapers you added stay in `~/.local/share/kosmicengine/wallpapers`, and y
 
 | Where | What |
 |---|---|
-| `engine` | the service that shows the wallpapers and changes the colors of the desktop, and what it shares with the page |
-| `settings` | the page and the themes it makes, as a library that Kosmic uses too, and the window around it |
+| `engine` | the service that shows the wallpapers, and what it shares with the page |
+| `settings` | the page, as a library that Kosmic uses too, and the window around it |
 | `install.sh`, `remove.sh`, `test-install.sh` | the installer, the way back, and the test for both with pretend build tools |
 | `pack.sh` | makes the ready-made download |
 

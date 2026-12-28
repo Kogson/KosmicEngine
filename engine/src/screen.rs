@@ -180,9 +180,16 @@ impl Screen {
 
     /// Whether someone is in a fullscreen window right now, like a game or a film.
     pub fn fullscreen(&self) -> bool {
-        self.state.windows.toplevels().any(|window| {
-            window.state.contains(&Is::Fullscreen) && window.state.contains(&Is::Activated)
-        })
+        self.in_front(Is::Fullscreen)
+    }
+
+    pub fn maximized(&self) -> bool {
+        self.in_front(Is::Maximized)
+    }
+
+    fn in_front(&self, how: Is) -> bool {
+        (self.state.windows.toplevels())
+            .any(|window| window.state.contains(&how) && window.state.contains(&Is::Activated))
     }
 
     /// Sleeps until the desktop has news, `bell` rings or the time is over. Tells whether it was the bell.

@@ -3,7 +3,7 @@
 //! The page for the wallpapers, in a window of its own and in Kosmic. The service `kosmicengine` shows them and follows
 //! every change right away.
 
-mod colors;
+mod menu;
 
 use std::{
     collections::VecDeque,
@@ -15,48 +15,29 @@ use std::{
 };
 
 use cosmic::{
-    Element,
     app::Task,
     cosmic_config::{self, ConfigGet, ConfigSet, CosmicConfigEntry},
     dialog::file_chooser::{self, FileFilter},
-    iced::{Alignment, Color, ContentFit, Length, Subscription},
-    widget::{
-        self, JustifyContent,
-        color_picker::{ColorPickerModel, ColorPickerUpdate, color_button},
-        settings,
-    },
+    iced::Subscription,
 };
-use kosmicengine::{CONFIG, Settings, Wallpaper};
+use kosmicengine::{CONFIG, Graphics, Look, Settings, Wallpaper};
 
 pub const APP_ID: &str = CONFIG;
 
 const MINUTES: [u32; 7] = [1, 5, 15, 30, 60, 120, 240];
-const MINUTE_NAMES: [&str; 7] = [
-    "1 minute",
-    "5 minutes",
-    "15 minutes",
-    "30 minutes",
-    "1 hour",
-    "2 hours",
-    "4 hours",
-];
 /// What the window for picking files shows
 const ENDINGS: [&str; 11] = [
     "mp4", "webm", "mkv", "mov", "m4v", "avi", "gif", "png", "jpg", "jpeg", "webp",
 ];
-/// What COSMIC can show itself. Of everything else it gets the picture that the service took.
-const PICTURES: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
-
 /// Where things are. Tests have their own.
 struct Places<'a> {
     /// The wallpapers, each in a folder of its own
     folder: &'a Path,
-    cosmic: &'a Path,
     /// The service, which can also take pictures of videos
     program: &'a Path,
 }
 
-/// Copies the file into a folder of its own and makes its theme. If that fails, nothing is left of it.
+/// Copies the file into a folder of its own. If that fails, nothing is left of it.
 fn add(file: &Path, places: &Places) -> Result<Wallpaper, String> {
     let mut id = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -96,13 +77,11 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
         places.program,
         ["--picture".as_ref(), copy.as_os_str(), picture.as_os_str()],
     )?;
-    let colors = image::open(&picture)
-        .map_err(|err| err.to_string())?
-        .to_rgb8();
-    image::imageops::thumbnail(&colors, 320, 180)
+    let picture = image::open(&picture).map_err(|err| err.to_string())?;
+    image::imageops::thumbnail(&picture.to_rgb8(), 320, 180)
         .save(folder.join("small.jpg"))
         .map_err(|err| err.to_string())?;
-    let wallpaper = Wallpaper {
+    Ok(Wallpaper {
         id,
         name: file
             .file_stem()
@@ -111,30 +90,10 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
             .into(),
         file: copy.to_str().ok_or("Its folder has a strange name")?.into(),
         moving: answer.trim() == "moving",
-        color: colors::main_color(&colors),
+        color: [0.0; 3],
         light: false,
-    };
-    make_look(&wallpaper, places).map_err(text)?;
-    Ok(wallpaper)
-}
-
-fn make_look(wallpaper: &Wallpaper, places: &Places) -> io::Result<()> {
-    let folder = places.folder.join(&wallpaper.id);
-    let file = Path::new(&wallpaper.file);
-    let ending = file.extension().unwrap_or_default();
-    let picture = if !wallpaper.moving && PICTURES.iter().any(|picture| ending == *picture) {
-        file.to_path_buf()
-    } else {
-        folder.join("picture.jpg")
-    };
-    colors::look(wallpaper.color, wallpaper.light, &picture, places.cosmic)?
-        .save(&folder.join("look.ron"))
-}
-
-fn make_looks(wallpapers: &[Wallpaper], places: &Places) -> Result<(), String> {
-    (wallpapers.iter())
-        .try_for_each(|wallpaper| make_look(wallpaper, places))
-        .map_err(|err| format!("The theme can't be made: {err}"))
+        look: Look::default(),
+    })
 }
 
 /// Runs the service for one task and returns what it says.
@@ -179,7 +138,6 @@ fn beside<T: Send + 'static>(
 fn here<T>(work: impl FnOnce(&Places) -> Result<T, String>) -> Result<T, String> {
     work(&Places {
         folder: &kosmicengine::folder(),
-        cosmic: &kosmicengine::cosmic(),
         program: &kosmicengine::program(),
     })
 }
@@ -215,12 +173,13 @@ pub enum Message {
     Picked(Vec<PathBuf>),
     Added(Result<Wallpaper, String>),
     Remove(String),
-    ShowPicker(Option<String>),
-    Picker(ColorPickerUpdate),
-    Light(String, bool),
-    /// The color stayed the same for a moment.
-    MakeLook(u32),
-    LookMade(u32, Result<(), String>),
+    Show(String),
+    /// The wallpaper that is shown looks like this now.
+    Look(Look),
+    /// All of them get the look of the one that is shown.
+    LookForAll,
+    Graphics(Graphics),
+    Save,
     /// The settings on the disk, which the service changes too
     Settings(Settings),
     Problem(String),
@@ -232,11 +191,11 @@ pub struct Page {
     settings: Settings,
     /// Files that still have to be added. The first one is being worked on.
     adding: VecDeque<PathBuf>,
-    /// The wallpaper whose color is being picked
-    picking: Option<(String, ColorPickerModel)>,
-    /// The wallpapers that need a new look, and how many changes there were
+    /// The wallpapers whose look is not saved yet
     changed: Vec<String>,
-    changes: u32,
+    graphics_changed: bool,
+    /// It is saved in a moment.
+    save_pending: bool,
     problem: Option<String>,
 }
 
@@ -259,9 +218,9 @@ impl Page {
             config,
             settings,
             adding: VecDeque::new(),
-            picking: None,
             changed: Vec::new(),
-            changes: 0,
+            graphics_changed: false,
+            save_pending: false,
             problem,
         }
     }
@@ -275,23 +234,54 @@ impl Page {
         }
     }
 
-    /// Takes over the list on the disk, which another window may have changed. Only what is not saved yet stays.
+    /// Takes over the list on the disk, which another window may have changed. Only looks that are not saved yet stay.
     fn read_list(&mut self) {
         let Some(Ok(mut list)) = (self.config.as_ref()).map(|c| c.get::<Vec<Wallpaper>>("list"))
         else {
             return;
         };
         for wallpaper in &mut list {
-            if let Some(changed) = self.changed().find(|mine| mine.id == wallpaper.id) {
-                wallpaper.clone_from(changed);
+            let mine = self.settings.list.iter().find(|w| w.id == wallpaper.id);
+            if let Some(mine) = mine.filter(|mine| self.changed.contains(&mine.id)) {
+                wallpaper.look = mine.look;
             }
         }
         self.settings.list = list;
     }
 
-    /// The wallpapers whose look does not fit anymore
-    fn changed(&self) -> impl Iterator<Item = &Wallpaper> {
-        (self.settings.list.iter()).filter(|wallpaper| self.changed.contains(&wallpaper.id))
+    fn save_list(&mut self) {
+        self.save("list", self.settings.list.clone());
+        self.changed.clear();
+    }
+
+    /// Saves at most every 50 ms, so dragging a slider stays smooth.
+    fn save_soon(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.save_pending, true) {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Message::Save
+        })
+    }
+
+    fn save_changes(&mut self) {
+        self.save_pending = false;
+        if !self.changed.is_empty() {
+            self.read_list();
+            self.save_list();
+        }
+        if std::mem::take(&mut self.graphics_changed) {
+            self.save("graphics", self.settings.graphics);
+        }
+    }
+
+    fn change_looks(&mut self, look: Look, of: impl Fn(&Wallpaper) -> bool) -> Task<Message> {
+        for wallpaper in self.settings.list.iter_mut().filter(|w| of(w)) {
+            wallpaper.look = look;
+            self.changed.push(wallpaper.id.clone());
+        }
+        self.save_soon()
     }
 
     fn add_next(&self) -> Task<Message> {
@@ -299,27 +289,6 @@ impl Page {
             return Task::none();
         };
         beside(move |places| add(&file, places), Message::Added)
-    }
-
-    /// Makes the look again once nothing changed for a moment, because the wallpaper starts again with it.
-    fn change(
-        &mut self,
-        id: &str,
-        wait: Duration,
-        change: impl FnOnce(&mut Wallpaper),
-    ) -> Task<Message> {
-        let list = &mut self.settings.list;
-        let Some(wallpaper) = list.iter_mut().find(|wallpaper| wallpaper.id == id) else {
-            return Task::none();
-        };
-        change(wallpaper);
-        self.changed.push(id.into());
-        self.changes += 1;
-        let change = self.changes;
-        cosmic::task::future(async move {
-            tokio::time::sleep(wait).await;
-            Message::MakeLook(change)
-        })
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -336,10 +305,29 @@ impl Page {
                 let settings = &self.settings;
                 let next = settings.shown().and_then(|shown| settings.after(&shown.id));
                 if let Some(next) = next.map(|next| next.id.clone()) {
-                    self.settings.current.clone_from(&next);
-                    self.save("current", next);
+                    return self.update(Message::Show(next));
                 }
             }
+            Message::Show(id) => {
+                self.settings.current.clone_from(&id);
+                self.save("current", id);
+            }
+            Message::Look(look) => {
+                if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
+                    return self.change_looks(look, |wallpaper| wallpaper.id == id);
+                }
+            }
+            Message::LookForAll => {
+                if let Some(look) = self.settings.shown().map(|shown| shown.look) {
+                    return self.change_looks(look, |_| true);
+                }
+            }
+            Message::Graphics(graphics) => {
+                self.settings.graphics = graphics;
+                self.graphics_changed = true;
+                return self.save_soon();
+            }
+            Message::Save => self.save_changes(),
             Message::Add => {
                 self.problem = None;
                 return cosmic::task::future(pick());
@@ -357,7 +345,7 @@ impl Page {
                     Ok(wallpaper) => {
                         self.read_list();
                         self.settings.list.push(wallpaper);
-                        self.save("list", self.settings.list.clone());
+                        self.save_list();
                     }
                     Err(problem) => self.problem = Some(problem),
                 }
@@ -366,72 +354,22 @@ impl Page {
             Message::Remove(id) => {
                 self.read_list();
                 self.settings.list.retain(|wallpaper| wallpaper.id != id);
-                self.save("list", self.settings.list.clone());
+                self.save_list();
                 if let Err(err) = remove(&id, &kosmicengine::folder()) {
                     self.problem = Some(format!("The wallpaper can't be deleted: {err}"));
                 }
             }
-            Message::ShowPicker(id) => {
-                let list = &self.settings.list;
-                self.picking = id.and_then(|id| {
-                    let wallpaper = list.iter().find(|wallpaper| wallpaper.id == id)?;
-                    let color = Color::from(wallpaper.color);
-                    Some((id, ColorPickerModel::new("Hex", "RGB", None, Some(color))))
-                });
-            }
-            Message::Picker(update) => {
-                let Some((id, picker)) = &mut self.picking else {
-                    return Task::none();
-                };
-                let live = match &update {
-                    ColorPickerUpdate::ActiveColor(hsv) => Some(Color::from(
-                        <cosmic::cosmic_theme::palette::Srgb as cosmic::cosmic_theme::palette::FromColor<_>>::from_color(*hsv),
-                    )),
-                    _ => None,
-                };
-                let task = picker.update(update);
-                // typed colors only count once they are confirmed
-                let Some(color) = live.or(picker.get_applied_color()) else {
-                    return task;
-                };
-                let id = id.clone();
-                let color = [color.r, color.g, color.b];
-                let old = self
-                    .settings
-                    .list
-                    .iter()
-                    .find(|wallpaper| wallpaper.id == id);
-                if old.is_none_or(|old| old.color == color) {
-                    return task;
-                }
-                let change = self.change(&id, Duration::from_millis(500), |wallpaper| {
-                    wallpaper.color = color;
-                });
-                return Task::batch([task, change]);
-            }
-            Message::Light(id, light) => {
-                return self.change(&id, Duration::ZERO, |wallpaper| wallpaper.light = light);
-            }
-            Message::MakeLook(change) if change == self.changes => {
-                let wallpapers = self.changed().cloned().collect::<Vec<_>>();
-                return beside(
-                    move |places| make_looks(&wallpapers, places),
-                    move |made| Message::LookMade(change, made),
-                );
-            }
-            Message::LookMade(change, made) if change == self.changes => {
-                self.read_list();
-                self.changed.clear();
-                match made {
-                    Ok(()) => self.save("list", self.settings.list.clone()),
-                    Err(problem) => self.problem = Some(problem),
-                }
-            }
-            // There was another change since then, which makes them all again.
-            Message::MakeLook(_) | Message::LookMade(..) => {}
             Message::Settings(settings) => {
                 let list = std::mem::take(&mut self.settings.list);
-                self.settings = Settings { list, ..settings };
+                let graphics = match self.graphics_changed {
+                    true => self.settings.graphics,
+                    false => settings.graphics,
+                };
+                self.settings = Settings {
+                    list,
+                    graphics,
+                    ..settings
+                };
                 self.read_list();
             }
             Message::Problem(problem) => self.problem = Some(problem),
@@ -446,144 +384,13 @@ impl Page {
 
     /// Call this before the window closes.
     pub fn close(&mut self) {
-        self.read_list();
-        let wallpapers = self.changed().cloned().collect::<Vec<_>>();
-        if !wallpapers.is_empty() && here(|places| make_looks(&wallpapers, places)).is_ok() {
-            self.save("list", self.settings.list.clone());
-        }
-    }
-
-    pub fn view(&self) -> Element<'_, Message> {
-        let space = cosmic::theme::spacing();
-        let Settings {
-            on, minutes, list, ..
-        } = &self.settings;
-
-        let change = settings::section()
-            .add(
-                settings::item::builder("Change the wallpaper and its theme")
-                    .description("Switched off, your own look comes back")
-                    .toggler(*on, Message::On),
-            )
-            .add(settings::item(
-                "Change every",
-                widget::dropdown(
-                    MINUTE_NAMES.to_vec(),
-                    MINUTES.iter().position(|minute| minute == minutes),
-                    Message::Every,
-                ),
-            ))
-            .add(settings::item(
-                "Next wallpaper",
-                widget::button::standard("Next now")
-                    .on_press_maybe((*on && list.len() > 1).then_some(Message::Next)),
-            ));
-
-        let shown = self.settings.shown();
-        let mut wallpapers = settings::section().title("Wallpapers");
-        for wallpaper in list {
-            let is_shown = *on && shown.is_some_and(|shown| shown.id == wallpaper.id);
-            wallpapers = wallpapers.add(self.card(wallpaper, is_shown));
-            if let Some((id, picker)) = &self.picking
-                && *id == wallpaper.id
-            {
-                wallpapers = wallpapers.add(
-                    widget::container(picker.builder(Message::Picker).build(
-                        "Recent colors",
-                        "Copy",
-                        "Copied",
-                    ))
-                    .center_x(Length::Fill),
-                );
-            }
-        }
-        let add = match self.adding.len() {
-            0 if list.is_empty() => {
-                "Videos, gifs and pictures. Each gets a theme in its colors.".into()
-            }
-            0 => String::new(),
-            1 => "Adding a wallpaper…".into(),
-            count => format!("Adding {count} wallpapers…"),
-        };
-        wallpapers = wallpapers.add(
-            widget::row::with_capacity(2)
-                .push(widget::text::body(add).width(Length::Fill))
-                .push(
-                    widget::button::suggested("Add")
-                        .on_press_maybe(self.adding.is_empty().then_some(Message::Add)),
-                )
-                .align_y(Alignment::Center)
-                .spacing(space.space_xs),
-        );
-
-        let mut page = Vec::with_capacity(3);
-        if let Some(problem) = &self.problem {
-            page.push(widget::warning(problem.as_str()).into());
-        }
-        page.extend([change.into(), wallpapers.into()]);
-        widget::scrollable(
-            widget::container(settings::view_column(page)).padding([0, space.space_m]),
-        )
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn card<'a>(&'a self, wallpaper: &'a Wallpaper, is_shown: bool) -> Element<'a, Message> {
-        let space = cosmic::theme::spacing();
-        let id = &wallpaper.id;
-        let small = kosmicengine::folder().join(id).join("small.jpg");
-        let picks = self
-            .picking
-            .as_ref()
-            .is_some_and(|(picking, _)| picking == id);
-        let look = widget::row::with_capacity(3)
-            .push(
-                color_button(
-                    Some(Message::ShowPicker((!picks).then(|| id.clone()))),
-                    Some(Color::from(wallpaper.color)),
-                    Length::FillPortion(12),
-                )
-                .width(Length::Fixed(48.0)),
-            )
-            .push(widget::text::body("Light"))
-            .push(
-                widget::toggler(wallpaper.light)
-                    .on_toggle(move |light| Message::Light(id.clone(), light)),
-            )
-            .align_y(Alignment::Center)
-            .spacing(space.space_xxs);
-        let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-            .tooltip("Remove")
-            .on_press(Message::Remove(id.clone()));
-        // In a narrow window the button goes below.
-        let controls = widget::flex_row(vec![look.into(), remove.into()])
-            .justify_content(JustifyContent::SPACE_BETWEEN)
-            .align_items(Alignment::Center)
-            .width(Length::Fill);
-        let mut text = widget::column::with_capacity(3)
-            .push(widget::text::heading(&wallpaper.name))
-            .spacing(space.space_xxs);
-        if is_shown {
-            text = text.push(widget::text::caption("Shown now"));
-        }
-        widget::row::with_capacity(2)
-            .push(
-                widget::image(small)
-                    .content_fit(ContentFit::Cover)
-                    .width(Length::Fixed(128.0))
-                    .height(Length::Fixed(72.0)),
-            )
-            .push(text.push(controls).width(Length::Fill))
-            .align_y(Alignment::Center)
-            .spacing(space.space_s)
-            .into()
+        self.save_changes();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kosmicengine::look::Look;
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     struct Test(PathBuf);
@@ -594,7 +401,6 @@ mod tests {
             let folder = format!("kosmic-page-{}-{name}", std::process::id());
             let test = Self(std::env::temp_dir().join(folder));
             fs::create_dir_all(test.0.join("wallpapers")).unwrap();
-            fs::create_dir_all(test.0.join("cosmic")).unwrap();
             let file = test.0.join("program");
             fs::write(&file, format!("#!/bin/sh\n{program}\n")).unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
@@ -609,7 +415,6 @@ mod tests {
         fn add(&self, file: &str) -> Result<Wallpaper, String> {
             let places = Places {
                 folder: &self.0.join("wallpapers"),
-                cosmic: &self.0.join("cosmic"),
                 program: &self.0.join("program"),
             };
             add(&self.0.join(file), &places)
@@ -647,10 +452,8 @@ mod tests {
         Message::Added(Ok(Wallpaper {
             id: id.into(),
             name: id.into(),
-            file: String::new(),
             moving: true,
-            color: [0.0; 3],
-            light: false,
+            ..Wallpaper::default()
         }))
     }
 
@@ -674,21 +477,59 @@ mod tests {
     }
 
     #[test]
-    fn a_color_that_is_not_saved_yet_stays() {
-        let test = Test::new("color", "");
+    fn a_look_that_is_not_saved_yet_stays() {
+        let test = Test::new("look", "");
+        let blur = Look {
+            blur: 0.5,
+            ..Look::default()
+        };
         let mut one = window(&test.0);
         let _ = one.update(wallpaper("test-1"));
         let _ = one.update(wallpaper("test-2"));
         let mut two = window(&test.0);
-        let _ = one.update(Message::Light("test-1".into(), true));
+        let _ = one.update(Message::Look(blur)); // of the first one, because nothing was chosen yet
         let _ = two.update(Message::Remove("test-2".into()));
         follow(&mut one);
         assert_eq!(ids(&one), ["test-1"]);
-        assert!(one.settings.list[0].light);
-        let _ = one.update(Message::LookMade(one.changes, Ok(())));
+        assert_eq!(one.settings.list[0].look, blur);
+        one.close();
         follow(&mut two);
-        assert!(two.settings.list[0].light);
+        assert_eq!(two.settings.list[0].look, blur);
         assert_eq!(ids(&two), ["test-1"]);
+    }
+
+    #[test]
+    fn a_look_belongs_to_one_wallpaper_or_to_all() {
+        let mut page = page(&["one", "two", "three"]);
+        let gray = Look {
+            saturation: 0.0,
+            ..Look::default()
+        };
+        let grays = |page: &Page| {
+            let list = page.settings.list.iter();
+            list.map(|w| w.look == gray).collect::<Vec<_>>()
+        };
+        let _ = page.update(Message::Show("two".into()));
+        let _ = page.update(Message::Look(gray));
+        assert_eq!(grays(&page), [false, true, false]);
+        let _ = page.update(Message::LookForAll);
+        assert_eq!(grays(&page), [true; 3]);
+    }
+
+    #[test]
+    fn graphics_are_saved_and_followed() {
+        let test = Test::new("graphics", "");
+        let (mut one, mut two) = (window(&test.0), window(&test.0));
+        let slow = Graphics {
+            fps: 30,
+            ..Graphics::default()
+        };
+        let _ = one.update(Message::Graphics(slow));
+        follow(&mut one); // something else changed before it is saved
+        assert_eq!(one.settings.graphics, slow);
+        let _ = one.update(Message::Save);
+        follow(&mut two);
+        assert_eq!(two.settings.graphics, slow);
     }
 
     #[test]
@@ -732,20 +573,12 @@ mod tests {
         );
         let wallpaper = test.add("My video.mp4").unwrap();
         assert_eq!(wallpaper.name, "My video");
-        assert!(wallpaper.moving && !wallpaper.light);
-        assert!(wallpaper.color[0] > 0.6 && wallpaper.color[2] < 0.3);
+        assert!(wallpaper.moving);
         assert_eq!(fs::read_to_string(&wallpaper.file).unwrap(), "a video");
         let folder = test.0.join("wallpapers").join(&wallpaper.id);
         assert!(Path::new(&wallpaper.file).starts_with(&folder));
-        let look = Look::load(&folder.join("look.ron")).unwrap();
-        let shown = &look.files["com.system76.CosmicBackground.Dark/v1/all"];
-        let picture = folder.join("picture.jpg");
-        assert!(
-            shown
-                .as_deref()
-                .unwrap()
-                .contains(picture.to_str().unwrap())
-        );
+        assert_eq!(wallpaper.picture(), folder.join("picture.jpg"));
+        assert!(wallpaper.picture().exists());
         assert!(folder.join("small.jpg").exists());
 
         // The same file again is another wallpaper.
@@ -758,10 +591,7 @@ mod tests {
         let test = Test::new("still", r#"cp "$2" "$3" && echo still"#);
         let wallpaper = test.add("red.jpg").unwrap();
         assert!(!wallpaper.moving);
-        let folder = test.0.join("wallpapers").join(&wallpaper.id);
-        let look = Look::load(&folder.join("look.ron")).unwrap();
-        let shown = &look.files["com.system76.CosmicBackground.Dark/v1/all"];
-        assert!(shown.as_deref().unwrap().contains(&wallpaper.file));
+        assert_eq!(wallpaper.picture(), Path::new(&wallpaper.file));
     }
 
     #[test]
@@ -790,11 +620,8 @@ mod tests {
     fn page(ids: &[&str]) -> Page {
         let wallpaper = |id: &&str| Wallpaper {
             id: id.to_string(),
-            name: String::new(),
-            file: String::new(),
             moving: true,
-            color: [0.0; 3],
-            light: false,
+            ..Wallpaper::default()
         };
         Page {
             config: None,
@@ -802,11 +629,7 @@ mod tests {
                 list: ids.iter().map(wallpaper).collect(),
                 ..Settings::default()
             },
-            adding: VecDeque::new(),
-            picking: None,
-            changed: Vec::new(),
-            changes: 0,
-            problem: None,
+            ..Page::new()
         }
     }
 
@@ -820,21 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_changes_are_all_made() {
-        let mut page = page(&["one", "two"]);
-        let _ = page.update(Message::Light("one".into(), true));
-        let _ = page.update(Message::Light("two".into(), true));
-        let waiting = |page: &Page| page.changed().map(|w| w.id.clone()).collect::<Vec<_>>();
-        assert_eq!(waiting(&page), ["one", "two"]);
-        // Made before the second change
-        let _ = page.update(Message::LookMade(1, Ok(())));
-        assert_eq!(waiting(&page), ["one", "two"]);
-        let _ = page.update(Message::LookMade(2, Ok(())));
-        assert!(waiting(&page).is_empty());
-        assert!(page.settings.list.iter().all(|wallpaper| wallpaper.light));
-    }
-
-    #[test]
     fn remove_stays_in_its_own_folder() {
         let test = Test::new("remove", "");
         let folder = test.0.join("wallpapers");
@@ -844,7 +652,7 @@ mod tests {
             "",
             ".",
             "..",
-            "../cosmic",
+            "../wallpapers",
             "one/..",
             "/",
             test.0.to_str().unwrap(),
@@ -852,7 +660,6 @@ mod tests {
             assert!(remove(id, &folder).is_err(), "{id}");
         }
         assert_eq!(test.wallpapers(), 2);
-        assert!(test.0.join("cosmic").exists());
         remove("one", &folder).unwrap();
         assert_eq!(test.wallpapers(), 1);
         remove("one", &folder).unwrap(); // gone already

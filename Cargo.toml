@@ -2,10 +2,6 @@
 members = ["engine", "settings"]
 resolver = "3"
 
-# Making themes takes 20 seconds without it, and the tests make many.
-[profile.dev.package.cosmic-theme]
-opt-level = 2
-
 [profile.release]
 lto = "fat"
 strip = true

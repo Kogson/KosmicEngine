@@ -1,5 +1,5 @@
 #!/bin/sh
-# Removes KosmicEngine and brings the look from before back. The wallpapers and settings stay.
+# Removes KosmicEngine and brings the wallpaper from before back. The wallpapers and settings stay.
 set -eu
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
@@ -12,13 +12,13 @@ if [ -z "${KOSMIC:-}" ] && [ -x "$kosmic/remove.sh" ] && grep -qx kosmicengine "
 	exec "$kosmic/remove.sh" kosmicengine
 fi
 
-# Before everything else: if the look from before can't be brought back, nothing is removed.
+# Before everything else: if the wallpaper from before can't be brought back, nothing is removed.
 systemctl --user disable --now kosmicengine 2>/dev/null || true
 # If the program is gone, that worked already and something later failed.
 if [ -e "$app/kosmicengine" ] && ! "$app/kosmicengine" --restore; then
 	# Without this file it never changed anything, for example because it does not run on this system at all.
 	if [ -e "$app/wallpapers/before.ron" ]; then
-		echo "The look from before can't be brought back, so nothing was removed. KosmicEngine is only switched off." >&2
+		echo "The wallpaper from before can't be brought back, so nothing was removed. KosmicEngine is only switched off." >&2
 		exit 1
 	fi
 fi
