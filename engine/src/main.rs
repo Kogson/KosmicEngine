@@ -139,7 +139,7 @@ impl Stage {
     fn start(&mut self, wallpaper: &Wallpaper, from: gst::ClockTime) -> Result<Vec<Player>> {
         player::decode_with(self.graphics.processor, &mut self.ranks);
         self.screen.show(true)?;
-        (self.screen.surfaces().iter())
+        (self.screen.surfaces()?.iter())
             .map(|target| {
                 let ringer = self.ringer.try_clone()?;
                 Player::start(

@@ -24,6 +24,7 @@ use gst_gl::prelude::*;
 use gst_gl_wayland::GLDisplayWayland;
 use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
 use kosmicengine::{Fit, Graphics, Look, Wallpaper};
+use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_client::{Connection, Proxy};
 
 use crate::screen::Target;
@@ -312,6 +313,25 @@ fn no_fences(context: &gst_gl::GLContext) {
     });
 }
 
+/// The `wl_surface` that GStreamer draws into. It only tells the window around it.
+fn surface(context: &gst_gl::GLContext) -> Option<*mut c_void> {
+    /// `struct wl_egl_window`, which every driver for Wayland reads as well
+    #[repr(C)]
+    struct Window {
+        version: isize,
+        sizes: [i32; 6],
+        driver: [*mut c_void; 3],
+        surface: *mut c_void,
+    }
+    let window = context.window()?;
+    // SAFETY: on Wayland it is one of these, and it stays as long as the pipeline.
+    unsafe {
+        let window = gst_gl::ffi::gst_gl_window_get_window_handle(window.as_ptr()) as *const Window;
+        let window = window.as_ref()?;
+        (window.version >= 3).then_some(window.surface)
+    }
+}
+
 /// The shortest video that fades into itself. A shorter one would not be ready again in time.
 const SHORTEST: f32 = 1.0;
 /// The next turn starts this many seconds before it is needed.
@@ -371,6 +391,8 @@ struct Film {
     /// Seconds of a video that fades into itself. The others go on by themselves.
     length: Option<f32>,
     looping: Option<JoinHandle<()>>,
+    /// Makes it as large as the screen
+    viewport: Option<WpViewport>,
 }
 
 impl Film {
@@ -387,7 +409,7 @@ impl Film {
         if let Some(cuda) = other.and_then(|film| film.pipeline.context("gst.cuda.context")) {
             pipeline.set_context(&cuda);
         }
-        let (film, sink) = fill(pipeline, wallpaper, graphics, target)?;
+        let (mut film, sink) = fill(pipeline, wallpaper, graphics, target)?;
         let bus = film.pipeline.bus().context("The pipeline has no bus")?;
         let display = display.clone();
         bus.set_sync_handler(move |_, message| {
@@ -408,6 +430,9 @@ impl Film {
             .context("The video is not drawn with OpenGL")?;
         never_wait(&context)?;
         no_fences(&context);
+        let surface = surface(&context).context("GStreamer draws into something unknown")?;
+        // SAFETY: GStreamer got its connection from `display`.
+        film.viewport = Some(unsafe { target.fit(surface) }?);
         Ok(film)
     }
 
@@ -510,6 +535,9 @@ impl Drop for Film {
             }
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
     }
 }
 
@@ -1007,8 +1035,6 @@ fn fill(
     close_gap(&way_in);
     join(&source, way_in);
 
-    // shortcut: a scaled screen gets as many pixels as its size in the units of the desktop, so 4K at 200 % looks like
-    // 1080p. Draw with an own EGL surface instead of glimagesink's when people ask for more.
     let overlay = (sink.dynamic_cast_ref::<gst_video::VideoOverlay>())
         .context("glimagesink can't draw into the desktop")?;
     // SAFETY: the surface belongs to the connection that GStreamer gets, and `Screen` keeps it until the player is gone.
@@ -1060,6 +1086,7 @@ fn fill(
         entry,
         length: None,
         looping: None,
+        viewport: None,
     };
     Ok((film, sink))
 }

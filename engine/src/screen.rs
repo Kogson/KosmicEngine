@@ -3,6 +3,7 @@
 //! A see-through surface behind the windows of every screen, for the player to draw into.
 
 use std::{
+    ffi::c_void,
     io::Read,
     os::{fd::AsFd, unix::net::UnixStream},
     time::Duration,
@@ -38,8 +39,9 @@ use sctk::{
         slot::{Buffer, SlotPool},
     },
 };
+use wayland_backend::client::ObjectId;
 use wayland_client::{
-    Connection, EventQueue, QueueHandle,
+    Connection, EventQueue, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{
         wl_output::{Transform, WlOutput},
@@ -51,15 +53,51 @@ use wayland_client::{
 /// What the player draws into.
 pub struct Target {
     pub surface: WlSurface,
-    /// In the units of the desktop, so on a scaled screen it has more pixels than this.
+    /// In pixels
     pub size: (u32, u32),
+    /// In the units of the desktop. On a scaled screen these are larger than a pixel.
+    units: (u32, u32),
+    viewporter: WpViewporter,
+    qh: QueueHandle<State>,
+}
+
+impl Target {
+    /// Shows another surface, which has `size` pixels, as large as the screen. That starts with its next picture.
+    ///
+    /// # Safety
+    /// It has to be a `wl_surface` of the same connection.
+    pub unsafe fn fit(&self, other: *mut c_void) -> Result<WpViewport> {
+        let backend = (self.surface.backend().upgrade()).context("The desktop is gone")?;
+        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), other.cast()) }?;
+        let other = WlSurface::from_id(&Connection::from_backend(backend), id)?;
+        let viewport = self.viewporter.get_viewport(&other, &self.qh, ());
+        viewport.set_destination(self.units.0 as i32, self.units.1 as i32);
+        Ok(viewport)
+    }
+}
+
+/// How many pixels something has that is as large as the screen. `mode` has those of the screen, maybe turned. COSMIC
+/// rounds the size, so it can be one more.
+fn pixels(size: (u32, u32), mode: (i32, i32)) -> (u32, u32) {
+    // Wayland counts scales in steps of 1/120.
+    let scale = 120.0 * mode.0.max(mode.1) as f32 / size.0.max(size.1) as f32;
+    let all = |units: u32| (units as f32 * scale.round() / 120.0).round() as u32;
+    (all(size.0), all(size.1))
+}
+
+fn pixels_on(outputs: &OutputState, output: &WlOutput, size: (u32, u32)) -> (u32, u32) {
+    let info = outputs.info(output);
+    let mode = info.and_then(|info| info.modes.into_iter().find(|mode| mode.current));
+    mode.map_or(size, |mode| pixels(size, mode.dimensions))
 }
 
 struct Sheet {
     output: WlOutput,
     layer: LayerSurface,
     viewport: WpViewport,
+    /// In the units of the desktop
     size: Option<(u32, u32)>,
+    pixels: (u32, u32),
 }
 
 impl Drop for Sheet {
@@ -161,16 +199,19 @@ impl Screen {
         self.show(true)
     }
 
-    pub fn surfaces(&self) -> Vec<Target> {
+    pub fn surfaces(&self) -> Result<Vec<Target>> {
+        let viewporter = self.state.viewporter.get()?;
         let sheets = self.state.sheets.iter();
-        sheets
-            .filter_map(|sheet| {
-                Some(Target {
-                    surface: sheet.layer.wl_surface().clone(),
-                    size: sheet.size?,
-                })
+        let targets = sheets.filter_map(|sheet| {
+            Some(Target {
+                surface: sheet.layer.wl_surface().clone(),
+                size: sheet.pixels,
+                units: sheet.size?,
+                viewporter: viewporter.clone(),
+                qh: self.queue.handle(),
             })
-            .collect()
+        });
+        Ok(targets.collect())
     }
 
     /// Whether a screen came, went or got another size since the last time.
@@ -247,6 +288,7 @@ impl State {
             layer,
             viewport,
             size: None,
+            pixels: (0, 0),
         });
         Ok(())
     }
@@ -290,7 +332,9 @@ impl LayerShellHandler for State {
             }
             layer.wl_surface().damage_buffer(0, 0, 1, 1);
             layer.commit();
+            let pixels = pixels_on(&self.outputs, &sheet.output, (width, height));
             self.changed |= sheet.size.replace((width, height)) != Some((width, height));
+            self.changed |= std::mem::replace(&mut sheet.pixels, pixels) != pixels;
         }
     }
 }
@@ -305,7 +349,17 @@ impl OutputHandler for State {
         self.changed |= self.shown;
     }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        for sheet in self
+            .sheets
+            .iter_mut()
+            .filter(|sheet| sheet.output == output)
+        {
+            let Some(size) = sheet.size else { continue };
+            let pixels = pixels_on(&self.outputs, &output, size);
+            self.changed |= std::mem::replace(&mut sheet.pixels, pixels) != pixels;
+        }
+    }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
         self.lost(|sheet| sheet.output == output);
@@ -402,3 +456,18 @@ delegate_shm!(State);
 delegate_simple!(State, WpViewporter, 1);
 delegate_toplevel_info!(State);
 wayland_client::delegate_noop!(State: ignore WpViewport);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scaled_screen_gets_all_its_pixels() {
+        assert_eq!(pixels((2560, 1440), (2560, 1440)), (2560, 1440));
+        assert_eq!(pixels((1920, 1080), (3840, 2160)), (3840, 2160)); // 200 %
+        assert_eq!(pixels((2194, 1234), (3840, 2160)), (3840, 2160)); // 175 %
+        // At 150 % COSMIC makes the screen half a pixel wider than it is, and draws that one too.
+        assert_eq!(pixels((1707, 960), (2560, 1440)), (2561, 1440));
+        assert_eq!(pixels((1080, 1920), (3840, 2160)), (2160, 3840)); // turned
+    }
+}
