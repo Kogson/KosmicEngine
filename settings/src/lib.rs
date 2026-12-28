@@ -20,7 +20,7 @@ use cosmic::{
     dialog::file_chooser::{self, FileFilter},
     iced::Subscription,
 };
-use kosmicengine::{CONFIG, Graphics, Look, Making, Settings, Wallpaper};
+use kosmicengine::{CONFIG, Graphics, Look, Making, Settings, Wallpaper, login};
 
 pub const APP_ID: &str = CONFIG;
 
@@ -119,6 +119,29 @@ fn ask(program: &Path, task: &[&OsStr]) -> Result<String, String> {
     Err(problem.trim_start_matches("Error: ").into())
 }
 
+fn login_script(program: &Path) -> PathBuf {
+    program.with_file_name("login-screen.sh")
+}
+
+/// Sets up the login screen or undoes that, with the rights of the system. `asks` lets the user type the password.
+fn set_login(asks: &Path, script: &Path, on: bool) -> Result<(), String> {
+    let done = Command::new(asks)
+        .arg(script)
+        .args((!on).then_some("--remove"))
+        .output()
+        .map_err(|err| format!("Your password can't be asked for: {err}"))?;
+    // They closed the question.
+    if done.status.success() || done.status.code() == Some(126) {
+        return Ok(());
+    }
+    let problem = String::from_utf8_lossy(&done.stderr);
+    let problem = problem.lines().rev().find(|line| !line.trim().is_empty());
+    Err(format!(
+        "The login screen stays as it is: {}",
+        problem.unwrap_or("that did not work")
+    ))
+}
+
 /// Starts it next to the window, which can be closed then. There is only one at a time, because they have one name.
 fn make_smoother(id: &str) -> Result<(), String> {
     let started = Command::new("systemd-run")
@@ -194,6 +217,9 @@ async fn pick() -> Message {
 #[derive(Debug, Clone)]
 pub enum Message {
     On(bool),
+    /// Whether the login screen has the wallpaper too. This asks for the password.
+    Login(bool),
+    LoginDone(Result<(), String>),
     Every(usize),
     Next,
     Add,
@@ -228,6 +254,8 @@ pub struct Page {
     graphics_changed: bool,
     /// It is saved in a moment.
     save_pending: bool,
+    /// Whether the login screen has the wallpaper, and `None` while that changes
+    login: Option<bool>,
     problem: Option<String>,
 }
 
@@ -253,6 +281,7 @@ impl Page {
             changed: Vec::new(),
             graphics_changed: false,
             save_pending: false,
+            login: Some(login::is_set_up()),
             problem,
         }
     }
@@ -330,6 +359,18 @@ impl Page {
             Message::On(on) => {
                 self.settings.on = on;
                 self.save("on", on);
+            }
+            Message::Login(on) => {
+                self.problem = None;
+                self.login = None;
+                return beside(
+                    move |places| set_login(Path::new("pkexec"), &login_script(places.program), on),
+                    Message::LoginDone,
+                );
+            }
+            Message::LoginDone(done) => {
+                self.login = Some(login::is_set_up());
+                self.problem = done.err();
             }
             Message::Every(index) => {
                 self.settings.minutes = MINUTES[index];
@@ -659,6 +700,26 @@ mod tests {
         assert!(test.add("missing.mp4").is_err());
         assert_eq!(test.wallpapers(), 0);
         assert!(test.0.join("My video.mp4").exists());
+    }
+
+    #[test]
+    fn the_login_screen_changes_only_with_the_password() {
+        let test = Test::new(
+            "login",
+            r#"echo "$@" >>"$(dirname "$0")/asked"; read -r code <"$(dirname "$0")/code"; echo "No wonder" >&2; exit $code"#,
+        );
+        let set = |code: &str, on| {
+            fs::write(test.0.join("code"), format!("{code}\n")).unwrap();
+            set_login(&test.0.join("program"), Path::new("/login-screen.sh"), on)
+        };
+        assert_eq!(set("0", true), Ok(()));
+        assert_eq!(set("126", false), Ok(())); // closed
+        assert!(set("127", true).unwrap_err().ends_with("No wonder"));
+        let asked = fs::read_to_string(test.0.join("asked")).unwrap();
+        assert_eq!(
+            asked,
+            "/login-screen.sh\n/login-screen.sh --remove\n/login-screen.sh\n"
+        );
     }
 
     #[test]

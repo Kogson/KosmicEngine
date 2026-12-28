@@ -41,15 +41,12 @@ good, bad and libav.
 
 ### Login screen
 
-COSMIC's login screen can have the wallpaper too, the one from when you logged out. This needs your password, because the
-login screen belongs to the system:
+With "Play on the login screen", COSMIC's login screen has the wallpaper too, with its look: the one from when you logged
+out. The login box waits until it plays, but never longer than 5 seconds. COSMIC's own login screen stays as it is, the
+wallpaper only plays behind it.
 
-```sh
-sudo kosmicengine/login-screen.sh
-```
-
-COSMIC's own login screen stays as it is, the wallpaper only plays behind it. Run this again after an update. To undo it, run
-`sudo /usr/local/lib/kosmicengine/login-screen.sh --remove`.
+This asks for your password, because the login screen belongs to the system. After an update, switch it off and on again.
+Without the window, `sudo /usr/local/lib/kosmicengine/login-screen.sh --remove` undoes it.
 
 ## Remove
 

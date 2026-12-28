@@ -27,7 +27,7 @@ rm -f "$app/kosmicengine" "$app/kosmicengine-settings" "$units/kosmicengine.serv
 	"$data/applications/$id.desktop" "$data/icons/hicolor/scalable/apps/$id.svg"
 systemctl --user daemon-reload
 rm -rf "$app/rife"
-rm -f "$app/remove.sh"
+rm -f "$app/remove.sh" "$app/login-screen.sh"
 rmdir "$app/wallpapers" "$app" 2>/dev/null || true
 echo "KosmicEngine is removed."
 [ ! -d /usr/local/lib/kosmicengine ] || echo "For the login screen: sudo /usr/local/lib/kosmicengine/login-screen.sh --remove"

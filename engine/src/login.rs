@@ -20,6 +20,11 @@ use crate::{
 pub const FOLDER: &str = "/var/lib/kosmicengine";
 const CLEAR: &str = "/usr/local/lib/kosmicengine/clear.png";
 
+/// Whether `login-screen.sh` did its work
+pub fn is_set_up() -> bool {
+    Path::new("/usr/local/bin/cosmic-greeter-start").exists()
+}
+
 /// What COSMIC says it shows on a screen
 #[derive(Serialize, Deserialize)]
 enum Shown {
@@ -29,41 +34,40 @@ enum Shown {
 /// Leaves the wallpaper in `folder` for the next login. COSMIC's login screen paints the picture from `state` over
 /// everything, so that becomes a clear one. After logging in, COSMIC puts its own there again.
 pub fn leave(mut settings: Settings, folder: &Path, state: &Path) -> io::Result<()> {
-    let mut shown = settings.shown().filter(|_| settings.on).cloned();
-    let files = folder.join("files");
-    match fs::remove_dir_all(&files) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => fs::create_dir(&files)?,
-    }
-    if let Some(wallpaper) = &mut shown {
-        let file = PathBuf::from(&wallpaper.file);
-        let there = |file: &Path| files.join(file.file_name().unwrap_or_default());
-        for file in [&file, &wallpaper.picture()] {
-            // A second name for the same file is there at once and takes no space.
-            if !there(file).exists() {
-                fs::hard_link(file, there(file))
-                    .or_else(|_| fs::copy(file, there(file)).map(drop))?;
-                fs::set_permissions(there(file), fs::Permissions::from_mode(0o644))?;
-            }
+    let (files, cosmic) = (folder.join("files"), folder.join("cosmic"));
+    for old in [&files, &cosmic] {
+        match fs::remove_dir_all(old) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
         }
-        wallpaper.file = there(&file).to_string_lossy().into();
-        Background::of(&wallpaper.picture()).apply(&folder.join("cosmic"))?;
     }
-    settings.on = shown.is_some();
-    settings.list = shown.into_iter().collect();
+    // Without them, the login screen is COSMIC's own.
+    let Some(mut wallpaper) = settings.shown().filter(|_| settings.on).cloned() else {
+        return Ok(());
+    };
+    fs::create_dir(&files)?;
+    let file = PathBuf::from(&wallpaper.file);
+    let there = |file: &Path| files.join(file.file_name().unwrap_or_default());
+    for file in [&file, &wallpaper.picture()] {
+        // A second name for the same file is there at once and takes no space.
+        if !there(file).exists() {
+            fs::hard_link(file, there(file)).or_else(|_| fs::copy(file, there(file)).map(drop))?;
+            fs::set_permissions(there(file), fs::Permissions::from_mode(0o644))?;
+        }
+    }
+    wallpaper.file = there(&file).to_string_lossy().into();
+    Background::of(&wallpaper.picture()).apply(&cosmic)?;
+    settings.list = vec![wallpaper];
     settings.making = None;
     Config::with_custom_path(CONFIG, Settings::VERSION, folder.into())
         .and_then(|config| settings.write_entry(&config))
         .map_err(io::Error::other)?;
 
-    if settings.on {
-        let screens: Vec<(String, Shown)> =
-            ron::from_str(&fs::read_to_string(state)?).map_err(io::Error::other)?;
-        let clear = (screens.into_iter()).map(|(screen, _)| (screen, Shown::Path(CLEAR.into())));
-        let clear = ron::to_string(&clear.collect::<Vec<_>>()).map_err(io::Error::other)?;
-        background::write(state, &clear)?;
-    }
-    Ok(())
+    let screens: Vec<(String, Shown)> =
+        ron::from_str(&fs::read_to_string(state)?).map_err(io::Error::other)?;
+    let clear = (screens.into_iter()).map(|(screen, _)| (screen, Shown::Path(CLEAR.into())));
+    let clear = ron::to_string(&clear.collect::<Vec<_>>()).map_err(io::Error::other)?;
+    background::write(state, &clear)
 }
 
 #[cfg(test)]
@@ -113,7 +117,7 @@ mod tests {
         fs::write(&state, before).unwrap();
         settings.on = false;
         leave(settings.clone(), &folder, &state).unwrap();
-        assert!(!left().on && !file.exists());
+        assert!(!folder.join("cosmic").exists() && !file.exists());
         assert_eq!(read(&state), before);
 
         // Without its file, too.

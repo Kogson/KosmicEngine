@@ -45,7 +45,7 @@ fi
 built=${BUILT:-${CARGO_TARGET_DIR:-target}/release}
 
 mkdir -p "$app" "$units"
-install -m755 "$built/kosmicengine" remove.sh "$app"
+install -m755 "$built/kosmicengine" remove.sh login-screen.sh "$app"
 if $own_window; then
 	mkdir -p "$data/applications"
 	install -m755 "$built/kosmicengine-settings" "$app"
@@ -64,4 +64,4 @@ systemctl --user restart kosmicengine
 echo
 echo "Installed. Open $(if $own_window; then echo KosmicEngine; else echo Kosmic; fi) from the launcher to add wallpapers."
 echo "To remove it: $app/remove.sh"
-[ ! -d /usr/local/lib/kosmicengine ] || echo "To update the login screen too: sudo /usr/local/lib/kosmicengine/login-screen.sh"
+[ ! -d /usr/local/lib/kosmicengine ] || echo "To update the login screen too, switch it off and on again."

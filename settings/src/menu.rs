@@ -11,7 +11,7 @@ use cosmic::{
 };
 use kosmicengine::{Fit, Graphics, Look, Settings, Wallpaper, artist};
 
-use crate::{MINUTES, Message, Page};
+use crate::{MINUTES, Message, Page, login_script};
 
 const MINUTE_NAMES: [&str; 7] = [
     "1 minute",
@@ -40,7 +40,7 @@ impl Page {
             let shown = self.settings.shown();
             let page = widget::column::with_capacity(6)
                 .push_maybe((self.problem.as_ref()).map(|text| widget::warning(text.as_str())))
-                .push(card(self.change(wide)))
+                .push(card(rows(vec![self.change(wide), self.login_screen()])))
                 .push(card(self.wallpapers(shown)))
                 .push_maybe(shown.and_then(|shown| self.smoother(shown)).map(card))
                 .push_maybe(shown.map(|shown| card(look(shown, wide))))
@@ -52,6 +52,27 @@ impl Page {
                 .into()
         })
         .into()
+    }
+
+    /// The login screen belongs to the system, so this asks for the password.
+    fn login_screen(&self) -> Element<'_, Message> {
+        let on = self.login.unwrap_or_default();
+        let can = self
+            .login
+            .filter(|_| login_script(&kosmicengine::program()).exists());
+        let label = widget::column::with_capacity(2)
+            .push(widget::text::body("Play on the login screen"))
+            .push(widget::text::caption("It may slow down booting a bit"))
+            .width(Length::Fill);
+        let switch = widget::toggler(on).on_toggle_maybe(can.map(|_| Message::Login));
+        hint(
+            widget::row::with_capacity(2)
+                .push(label)
+                .push(switch)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            "The login box comes when the wallpaper is there. This asks for your password",
+        )
     }
 
     fn change(&self, wide: bool) -> Element<'_, Message> {

@@ -1,12 +1,13 @@
 #!/bin/sh
-# Shows the wallpaper behind COSMIC's login screen too: sudo ./login-screen.sh
-# To undo it: sudo ./login-screen.sh --remove
+# Shows the wallpaper behind COSMIC's login screen too. The switch in the window runs this with pkexec.
+# By hand: sudo ./login-screen.sh, and to undo it: sudo ./login-screen.sh --remove
 set -eu
 lib=/usr/local/lib/kosmicengine
 start=/usr/local/bin/cosmic-greeter-start
 left=/var/lib/kosmicengine
 
-[ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] || {
+user=${SUDO_USER:-${PKEXEC_UID:+$(id -nu "$PKEXEC_UID")}}
+[ "$(id -u)" = 0 ] && [ -n "$user" ] || {
 	echo "This changes the login screen, so it needs sudo: sudo $0 $*" >&2
 	exit 1
 }
@@ -20,7 +21,7 @@ grep -q '^exec cosmic-comp cosmic-greeter' /usr/bin/cosmic-greeter-start 2>/dev/
 	echo "COSMIC's login screen starts in another way here, so nothing was changed." >&2
 	exit 1
 }
-home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+home=$(getent passwd "$user" | cut -d: -f6)
 
 # The programs belong to root: nobody else may decide what runs where passwords are typed.
 install -d "$lib" "${start%/*}"
@@ -31,20 +32,29 @@ echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63Ng
 cat >"$lib/login" <<'END'
 #!/bin/sh
 # Runs as the user of the login screen: COSMIC's own login screen, with the wallpaper behind it.
-(
-	own=$XDG_RUNTIME_DIR/kosmicengine
-	rm -rf "$own"
-	mkdir "$own" && cp -r /var/lib/kosmicengine/cosmic "$own" || exit
-	export XDG_CONFIG_HOME="$own" XDG_DATA_HOME="$own" XDG_STATE_HOME="$own" MALLOC_ARENA_MAX=2
-	cosmic-bg & # its picture, until the video is there
-	exec /usr/local/lib/kosmicengine/kosmicengine
-) &
+left=/var/lib/kosmicengine/cosmic
+own=$XDG_RUNTIME_DIR/kosmicengine
+ours() { XDG_CONFIG_HOME="$own" XDG_DATA_HOME="$own" XDG_STATE_HOME="$own" MALLOC_ARENA_MAX=2 "$@"; }
+if [ -d $left ] && rm -rf "$own" && mkdir "$own" && cp -r $left "$own"; then
+	ours /usr/local/lib/kosmicengine/kosmicengine >"$own/says" 2>&1 &
+	# The login box comes when the video is there, and after 5 seconds in any case.
+	tries=50
+	until grep -q 'is there after' "$own/says"; do
+		tries=$((tries - 1))
+		if [ $tries = 0 ] || grep -q 'is skipped' "$own/says"; then
+			ours cosmic-bg & # its picture instead
+			break
+		fi
+		sleep .1
+	done
+	grep -E 'is there after|is skipped|rror' "$own/says" | systemd-cat -t kosmicengine
+fi
 exec cosmic-greeter
 END
 chmod 755 "$lib/login"
 # Only that user and the login screen can look in here.
 install -d -m750 "$left"
-chown "$SUDO_USER:cosmic-greeter" "$left"
+chown "$user:cosmic-greeter" "$left"
 
 # Last, because from now on it counts. It is found before COSMIC's own one, and without it everything is as before.
 cat >"$start.new" <<'END'

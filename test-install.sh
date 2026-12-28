@@ -25,7 +25,7 @@ parts() { tr '\n' ' ' <"$share/kosmic/parts"; }
 is() { [ "$2" = "$3" ] || { echo "$1: got \"$2\", wanted \"$3\""; exit 1; }; }
 
 new_home; install
-is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengine kosmicengine-settings remove.sh "
+is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengine kosmicengine-settings login-screen.sh remove.sh "
 is "with an icon" "$(cd "$share/icons/hicolor/scalable/apps" && ls)" "io.github.kogson.KosmicEngine.svg"
 is "the entry starts it" "$(sed -n 's/^Exec=//p' "$share/applications/io.github.kogson.KosmicEngine.desktop")" "$app/kosmicengine-settings"
 is "the service starts too" "$(sed -n 's/^ExecStart=//p' "$units/kosmicengine.service")" "$app/kosmicengine"
@@ -73,7 +73,7 @@ is "the same with an empty dpkg" "$(entries)$(grep -c libav "$HOME/out")$(grep -
 
 # With Kosmic it is a page there and not an app of its own.
 new_home; KOSMIC=1 install
-is "called by Kosmic" "$(entries)$(ls "$app" | tr '\n' ' ')$(ls "$share")" "kosmicengine remove.sh kosmicengine"
+is "called by Kosmic" "$(entries)$(ls "$app" | tr '\n' ' ')$(ls "$share")" "kosmicengine login-screen.sh remove.sh kosmicengine"
 is "and builds no window" "$(grep '^cargo' "$HOME/log")" "cargo build --release --locked -p kosmicengine"
 KOSMIC=1 remove
 is "removed by Kosmic" "$(left)" ""
