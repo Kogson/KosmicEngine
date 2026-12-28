@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Plays one video on one screen, on the graphics card from beginning to end.
+//! Plays one video on one screen, on the graphics card. Only between NVIDIA's decoder and OpenGL ES, which GStreamer
+//! picks, the pictures go through the normal memory. Desktop OpenGL avoids that, but takes more of the processor.
 
 use std::{
     ffi::c_void,
@@ -356,14 +357,19 @@ struct Film {
 }
 
 impl Film {
-    /// Waits at its first picture, see-through.
+    /// Waits at its first picture, see-through. `other` is a film of the same player.
     fn open(
+        other: Option<&Self>,
         wallpaper: &Wallpaper,
         graphics: &Graphics,
         target: &Target,
         display: &GLDisplayWayland,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::new();
+        // Left alone, every film opens NVIDIA's decoder anew, which takes 170 MiB of the graphics card each time.
+        if let Some(cuda) = other.and_then(|film| film.pipeline.context("gst.cuda.context")) {
+            pipeline.set_context(&cuda);
+        }
         let (film, sink) = fill(pipeline, wallpaper, graphics, target)?;
         let bus = film.pipeline.bus().context("The pipeline has no bus")?;
         let display = display.clone();
@@ -508,12 +514,12 @@ impl Player {
         display: &GLDisplayWayland,
         bell: UnixStream,
     ) -> Result<Self> {
-        let open = || Film::open(wallpaper, graphics, target, display);
-        let mut films = vec![open()?];
+        let open = |other| Film::open(other, wallpaper, graphics, target, display);
+        let mut films = vec![open(None)?];
         let length = films[0].pipeline.query_duration::<gst::ClockTime>();
         let length = length.map_or(0.0, gst::ClockTime::seconds_f32);
         if wallpaper.moving && wallpaper.look.loop_fade > 0.0 && length >= SHORTEST {
-            match open() {
+            match open(films.first()) {
                 Ok(film) => films.push(film),
                 Err(err) => eprintln!("{} can't fade into itself: {err:#}", wallpaper.name),
             }
