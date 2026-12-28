@@ -30,4 +30,5 @@ rm -rf "$app/rife"
 rm -f "$app/remove.sh"
 rmdir "$app/wallpapers" "$app" 2>/dev/null || true
 echo "KosmicEngine is removed."
+[ ! -d /usr/local/lib/kosmicengine ] || echo "For the login screen: sudo /usr/local/lib/kosmicengine/login-screen.sh --remove"
 [ ! -d "$app/wallpapers" ] || echo "Your wallpapers are still in $app/wallpapers. Delete that folder if you don't need them."

@@ -125,7 +125,7 @@ fn read(file: &Path) -> io::Result<Option<String>> {
 }
 
 /// All at once, so nobody reads half a file. Leaves files alone that have it already.
-fn write(file: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write(file: &Path, text: &str) -> io::Result<()> {
     if read(file)?.as_deref() == Some(text) {
         return Ok(());
     }

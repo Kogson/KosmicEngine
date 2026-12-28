@@ -22,7 +22,7 @@ use gst_gl_wayland::GLDisplayWayland;
 use kosmicengine::{
     CONFIG, Graphics, Settings, Wallpaper,
     background::{self, Background},
-    cosmic, folder,
+    cosmic, cosmic_shows, folder, login,
 };
 use player::Player;
 use screen::Screen;
@@ -38,6 +38,13 @@ fn main() -> Result<()> {
     match &arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => serve(),
         ["--restore"] => restore(),
+        // Only some have a login screen that shows it.
+        ["--login"] if !Path::new(login::FOLDER).is_dir() => Ok(()),
+        ["--login"] => Ok(login::leave(
+            read(&config()?),
+            Path::new(login::FOLDER),
+            &cosmic_shows(),
+        )?),
         ["--picture", file, to] => {
             let moving = player::picture(Path::new(file), Path::new(to))?;
             println!("{}", if moving { "moving" } else { "still" });
@@ -51,7 +58,7 @@ fn main() -> Result<()> {
         ["--smooth", id] => fps::make(id),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
         ),
     }
 }

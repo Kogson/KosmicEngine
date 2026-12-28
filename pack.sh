@@ -19,7 +19,7 @@ if grep -laF "$HOME" "$pack"/ready/*; then
 	exit 1
 fi
 
-cp LICENSE README.md install.sh remove.sh ./*.service ./*.desktop ./*.svg "$pack"
+cp LICENSE README.md install.sh remove.sh login-screen.sh ./*.service ./*.desktop ./*.svg "$pack"
 echo "KosmicEngine: https://github.com/Kogson/KosmicEngine at commit $(git rev-parse HEAD)" >"$pack/SOURCE"
 tar cJf "$to/kosmicengine.tar.xz" -C "$work" kosmicengine
 (cd "$to" && sha256sum kosmicengine.tar.xz >kosmicengine.tar.xz.sha256 && ls -l kosmicengine.tar.xz)

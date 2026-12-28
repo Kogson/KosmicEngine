@@ -7,7 +7,7 @@ use std::{
     ffi::c_void,
     io::Read,
     os::{fd::AsFd, unix::net::UnixStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -17,6 +17,7 @@ use cosmic_client_toolkit::{
             zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1},
             zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1,
         },
+        session_lock_layer::v1::client::cosmic_session_lock_layer_manager_v1::CosmicSessionLockLayerManagerV1,
         toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as Is,
     },
     delegate_toplevel_info,
@@ -129,6 +130,7 @@ struct State {
     layers: LayerShell,
     viewporter: SimpleGlobal<WpViewporter, 1>,
     overlaps: SimpleGlobal<ZcosmicOverlapNotifyV1, 1>,
+    lock: SimpleGlobal<CosmicSessionLockLayerManagerV1, 1>,
     shm: Shm,
     windows: ToplevelInfoState,
     /// One see-through pixel, stretched over the screen. Without content of its own a surface shows no video either.
@@ -141,6 +143,8 @@ struct State {
     added: bool,
     /// The other wallpapers so far. The last one that came is on top.
     known: HashSet<String>,
+    /// How often we were told of one, since our surfaces are there
+    heard: usize,
 }
 
 pub struct Screen {
@@ -166,6 +170,7 @@ impl Screen {
                 .context("This desktop has no room for a wallpaper")?,
             viewporter: SimpleGlobal::bind(&globals, &qh)?,
             overlaps: SimpleGlobal::bind(&globals, &qh)?,
+            lock: SimpleGlobal::bind(&globals, &qh)?,
             shm,
             windows: ToplevelInfoState::try_new(&registry, &qh).context("This is not COSMIC")?,
             registry,
@@ -176,6 +181,7 @@ impl Screen {
             changed: false,
             added: false,
             known: HashSet::new(),
+            heard: 0,
         };
         // The screens, and what is on them
         queue.roundtrip(&mut state)?;
@@ -196,24 +202,45 @@ impl Screen {
         if self.state.shown != shown {
             self.state.shown = shown;
             self.state.sheets.clear();
-            // Another wallpaper that we hear of for the first time may have come just after ours. The next try is above it.
-            let mut known = usize::MAX;
-            while shown && known != self.state.known.len() {
-                known = self.state.known.len();
-                self.state.sheets.clear();
-                let qh = self.queue.handle();
-                for output in self.state.outputs.outputs() {
-                    self.state.cover(&qh, output)?;
-                }
-                // The desktop answers with their sizes, and then with what else is there.
-                for _ in 0..3 {
-                    self.queue.roundtrip(&mut self.state)?;
+            let mut known = self.state.known.len();
+            if shown {
+                self.cover()?;
+                self.listen()?;
+                // One that we hear of for the first time may have come just after ours. The next try is above it.
+                if known != self.state.known.len() {
+                    known = self.state.known.len();
+                    self.state.sheets.clear();
+                    self.cover()?;
                 }
             }
-            self.state.changed = false;
-            self.state.added = false;
+            self.state.added = known != self.state.known.len();
+            self.state.changed = self.state.added;
         }
         self.connection.flush()?;
+        Ok(())
+    }
+
+    fn cover(&mut self) -> Result<()> {
+        self.state.heard = 0;
+        let qh = self.queue.handle();
+        for output in self.state.outputs.outputs() {
+            self.state.cover(&qh, output)?;
+        }
+        // The desktop answers with their sizes.
+        self.queue.roundtrip(&mut self.state)?;
+        Ok(())
+    }
+
+    /// Waits until COSMIC told for each of our surfaces what else is there. It looks every 150 ms, and says nothing if
+    /// there is nothing.
+    fn listen(&mut self) -> Result<()> {
+        let (quiet, _ringer) = UnixStream::pair()?;
+        let start = Instant::now();
+        while self.state.heard < self.state.sheets.len()
+            && let Some(rest) = Duration::from_millis(200).checked_sub(start.elapsed())
+        {
+            self.wait(&quiet, Some(rest))?;
+        }
         Ok(())
     }
 
@@ -326,6 +353,10 @@ impl State {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         // Clicks go through to whatever the desktop has there.
         layer.set_input_region(Some(Region::new(&self.compositor)?.wl_region()));
+        // COSMIC's own wallpaper is behind the lock screen too.
+        if let (Ok(lock), SurfaceKind::Wlr(surface)) = (self.lock.get(), layer.kind()) {
+            lock.set_show_on_lock(surface);
+        }
         layer.commit();
         self.sheets.push(Sheet {
             output,
@@ -406,10 +437,12 @@ impl Dispatch<ZcosmicOverlapNotificationV1, ()> for State {
             ..
         } = event
             && namespace != NAME
-            && state.known.insert(identifier)
         {
-            state.changed = true;
-            state.added = true;
+            state.heard += 1;
+            if state.known.insert(identifier) {
+                state.changed = true;
+                state.added = true;
+            }
         }
     }
 }
@@ -530,6 +563,7 @@ delegate_registry!(State);
 delegate_shm!(State);
 delegate_simple!(State, WpViewporter, 1);
 delegate_simple!(State, ZcosmicOverlapNotifyV1, 1);
+delegate_simple!(State, CosmicSessionLockLayerManagerV1, 1);
 delegate_toplevel_info!(State);
 wayland_client::delegate_noop!(State: ignore WpViewport);
 

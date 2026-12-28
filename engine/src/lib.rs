@@ -3,6 +3,7 @@
 //! What the wallpaper service and its settings share.
 
 pub mod background;
+pub mod login;
 
 use std::{
     ops::RangeInclusive,
@@ -330,6 +331,12 @@ pub fn artist() -> PathBuf {
 /// COSMIC's settings
 pub fn cosmic() -> PathBuf {
     home("XDG_CONFIG_HOME", ".config").join("cosmic")
+}
+
+/// Where COSMIC's own wallpaper program says what it shows
+pub fn cosmic_shows() -> PathBuf {
+    home("XDG_STATE_HOME", ".local/state")
+        .join("cosmic/com.system76.CosmicBackground/v1/wallpapers")
 }
 
 #[cfg(test)]

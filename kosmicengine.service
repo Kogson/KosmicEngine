@@ -11,6 +11,8 @@ StartLimitIntervalSec=60
 # Every video has new threads. With a memory pool for each, it grows from 190 to over 360 MB after 90 changes.
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=@DIR@/kosmicengine
+# For the login screen, if login-screen.sh set it up
+ExecStopPost=-@DIR@/kosmicengine --login
 Restart=on-failure
 RestartSec=2
 

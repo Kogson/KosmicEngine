@@ -64,3 +64,4 @@ systemctl --user restart kosmicengine
 echo
 echo "Installed. Open $(if $own_window; then echo KosmicEngine; else echo Kosmic; fi) from the launcher to add wallpapers."
 echo "To remove it: $app/remove.sh"
+[ ! -d /usr/local/lib/kosmicengine ] || echo "To update the login screen too: sudo /usr/local/lib/kosmicengine/login-screen.sh"
