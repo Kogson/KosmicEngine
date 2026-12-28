@@ -102,6 +102,17 @@ fn next(settings: &Settings, id: &str, broken: &HashSet<String>) -> Option<Wallp
     None
 }
 
+/// Gives the memory of old players back to the system. The C library keeps up to 13 MB of each for later.
+fn give_back() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            safe fn malloc_trim(keep: usize) -> i32;
+        }
+        malloc_trim(0);
+    }
+}
+
 /// What is behind the windows right now
 struct Stage {
     // These three end in this order: the players draw with the display, and that uses the connection of the screen.
@@ -172,6 +183,7 @@ impl Stage {
         }
         new.iter().for_each(Player::settle);
         self.players = new;
+        give_back();
         if !appear {
             self.screen.show(false)?;
         }
