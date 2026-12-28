@@ -2,6 +2,7 @@
 Description=Shows and changes the wallpaper (KosmicEngine)
 PartOf=graphical-session.target
 After=graphical-session.target
+# At login kosmicengine.path starts it a bit earlier.
 # Other desktops start this target too.
 ConditionEnvironment=XDG_CURRENT_DESKTOP=COSMIC
 # With 2 seconds in between, the usual limit of 5 starts in 10 seconds would never end it.

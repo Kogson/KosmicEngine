@@ -1,0 +1,9 @@
+[Unit]
+Description=Starts KosmicEngine as soon as the desktop is there
+# graphical-session.target, which starts it too, comes a second later. Until then COSMIC's picture would stand still.
+
+[Path]
+PathExistsGlob=%t/wayland-*
+
+[Install]
+WantedBy=default.target

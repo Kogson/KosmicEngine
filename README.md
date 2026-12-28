@@ -14,6 +14,7 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
   wallpaper pauses. It can also pause for maximized windows and on battery, show fewer pictures a second, or draw in a
   lower resolution. A picture without effects costs nothing.
 - **It goes on behind the lock screen.** For the login screen, see below.
+- **There right after you log in,** with its look: until the video plays, you see the picture it starts with.
 - **Your own wallpaper comes back** when you switch it off or remove it.
 
 > [!NOTE]
@@ -78,6 +79,7 @@ The wallpapers you added stay in `~/.local/share/kosmicengine/wallpapers`, and y
 |---|---|
 | `engine` | the service that shows the wallpapers, and what it shares with the page |
 | `settings` | the page, as a library that Kosmic uses too, and the window around it |
+| `kosmicengine.service`, `kosmicengine.path` | start it, at login as soon as the desktop is there |
 | `login-screen.sh` | the wallpaper behind the login screen |
 | `install.sh`, `remove.sh`, `test-install.sh` | the installer, the way back, and the test for both with pretend build tools |
 | `pack.sh` | makes the ready-made download |

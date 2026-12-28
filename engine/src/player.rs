@@ -283,6 +283,22 @@ impl Paint {
     }
 }
 
+fn hardware_decoders() -> impl Iterator<Item = gst::ElementFactory> {
+    let kind = gst::ElementFactoryType::DECODER;
+    let decoders = gst::ElementFactory::factories_with_type(kind, gst::Rank::MARGINAL);
+    decoders.into_iter().filter(|decoder| {
+        let class = decoder.metadata(gst::ELEMENT_METADATA_KLASS);
+        class.is_some_and(|class| class.contains("Hardware"))
+    })
+}
+
+/// Asks the graphics card what it can decode. That takes NVIDIA's half a second, so it is done while COSMIC still starts.
+pub fn load_decoders() {
+    for decoder in hardware_decoders() {
+        let _ = decoder.load(); // if that fails, the first video says why
+    }
+}
+
 /// Whether the graphics card's decoders may be used. GStreamer takes the one with the highest rank.
 pub fn decode_with(processor: bool, ranks: &mut Vec<(gst::ElementFactory, gst::Rank)>) {
     if !processor {
@@ -290,16 +306,9 @@ pub fn decode_with(processor: bool, ranks: &mut Vec<(gst::ElementFactory, gst::R
             decoder.set_rank(rank);
         }
     } else if ranks.is_empty() {
-        let decoders = gst::ElementFactory::factories_with_type(
-            gst::ElementFactoryType::DECODER,
-            gst::Rank::MARGINAL,
-        );
-        for decoder in decoders {
-            let class = decoder.metadata(gst::ELEMENT_METADATA_KLASS);
-            if class.is_some_and(|class| class.contains("Hardware")) {
-                ranks.push((decoder.clone(), decoder.rank()));
-                decoder.set_rank(gst::Rank::NONE);
-            }
+        for decoder in hardware_decoders() {
+            ranks.push((decoder.clone(), decoder.rank()));
+            decoder.set_rank(gst::Rank::NONE);
         }
     }
 }
@@ -767,18 +776,38 @@ fn in_video(most: i32, speed: f32) -> i32 {
 /// Saves one picture of a wallpaper, from a quarter into it if it is a video. Tells whether it moves.
 pub fn picture(file: &Path, to: &Path) -> Result<bool> {
     gst::init()?;
+    take(file, &[make("videoconvert")?], to)
+}
+
+/// The same picture the way the wallpaper looks on a screen of this size. The video starts there too, so after logging in
+/// it only begins to move.
+pub fn still(wallpaper: &Wallpaper, screen: (u32, u32), to: &Path) -> Result<()> {
+    gst::init()?;
+    let Drawing {
+        mut chain, paint, ..
+    } = drawing(wallpaper, &Graphics::default(), screen)?;
+    let mut paint = paint.lock().unwrap();
+    paint.fade = 1.0;
+    paint.set();
+    drop(paint);
+    chain.extend([make("gldownload")?, make("videoconvert")?]);
+    take(Path::new(&wallpaper.file), &chain, to)?;
+    Ok(())
+}
+
+fn take(file: &Path, chain: &[gst::Element], to: &Path) -> Result<bool> {
     let source = source(file)?;
-    let convert = gst::ElementFactory::make("videoconvert").build()?;
-    let sink = gst::ElementFactory::make("fakesink").build()?;
+    let sink = make("fakesink")?;
     let pipeline = gst::Pipeline::new();
-    pipeline.add_many([&source, &convert, &sink])?;
+    pipeline.add_many([&source, &sink])?;
+    pipeline.add_many(chain)?;
+    gst::Element::link_many(chain)?;
+    let (first, last) = (&chain[0], &chain[chain.len() - 1]);
     // From the normal memory, not from the graphics card's
-    convert.link_filtered(&sink, &"video/x-raw".parse()?)?;
+    last.link_filtered(&sink, &"video/x-raw".parse()?)?;
     join(
         &source,
-        convert
-            .static_pad("sink")
-            .context("videoconvert has no sink")?,
+        first.static_pad("sink").context("There is no way in")?,
     );
     let bus = pipeline.bus().context("The pipeline has no bus")?;
     let taken = (|| {
@@ -1113,15 +1142,23 @@ fn close_gap(pad: &gst::Pad) {
     });
 }
 
-/// From the file to the screen
-fn fill(
-    pipeline: gst::Pipeline,
+/// The way from a decoded picture to one with its look, as large as the screen
+struct Drawing {
+    chain: Vec<gst::Element>,
+    limit: gst::Element,
+    entry: gst::Pad,
+    paint: Arc<Mutex<Paint>>,
+}
+
+fn make(name: &str) -> Result<gst::Element, gst::glib::BoolError> {
+    gst::ElementFactory::make(name).build()
+}
+
+fn drawing(
     wallpaper: &Wallpaper,
     graphics: &Graphics,
-    target: &Target,
-) -> Result<(Film, gst::Element)> {
-    let source = source(Path::new(&wallpaper.file))?;
-    let make = |name: &str| gst::ElementFactory::make(name).build();
+    (width, height): (u32, u32),
+) -> Result<Drawing> {
     let mut chain = Vec::new();
     if !wallpaper.moving {
         chain.push(make("imagefreeze")?);
@@ -1138,7 +1175,6 @@ fn fill(
         shader.set_property("fragment", format!("{HEAD}{code}"));
         Ok([shader, only(&drawn(size))?])
     };
-    let (width, height) = target.size;
     let part = |pixels: u32| ((pixels as f32 * graphics.resolution) as u32).max(1);
     let screen = (part(width), part(height));
     let (mut blur, mut sizes) = (Vec::new(), Vec::new());
@@ -1154,32 +1190,13 @@ fn fill(
     let [high, only_high] = draw(SHADER, screen)?;
     sizes.push(only_wide.clone());
     chain.extend([wide.clone(), only_wide, high.clone(), only_high]);
-    let smooth = Smooth::new(most(graphics));
-    chain.push(smooth.clone().upcast());
-    let sink = make("glimagesinkelement")?;
-    sink.set_property("ignore-alpha", false);
-    sink.set_property("force-aspect-ratio", false); // the shader fits it already
-    chain.push(sink.clone());
-    pipeline.add(&source)?;
-    pipeline.add_many(&chain)?;
-    gst::Element::link_many(&chain)?;
-    // Decoding ahead with a queue here would double the work of the processor: the graphics card's driver waits actively.
-    let way_in = chain[0].static_pad("sink").context("There is no way in")?;
-    close_gap(&way_in);
-    join(&source, way_in);
-
-    let overlay = (sink.dynamic_cast_ref::<gst_video::VideoOverlay>())
-        .context("glimagesink can't draw into the desktop")?;
-    // SAFETY: the surface belongs to the connection that GStreamer gets, and `Screen` keeps it until the player is gone.
-    unsafe { overlay.set_window_handle(target.surface.id().as_ptr() as usize) };
-    overlay.set_render_rectangle(0, 0, width as i32, height as i32)?;
 
     let paint = Arc::new(Mutex::new(Paint {
         shaders: [wide, high],
         blur,
         sizes,
-        video: target.size,
-        real: target.size,
+        video: (width, height),
+        real: (width, height),
         pixels: (0, 0),
         screen,
         look: wallpaper.look,
@@ -1209,6 +1226,49 @@ fn fill(
         }
         gst::PadProbeReturn::Ok
     });
+    Ok(Drawing {
+        chain,
+        limit,
+        entry,
+        paint,
+    })
+}
+
+/// From the file to the screen
+fn fill(
+    pipeline: gst::Pipeline,
+    wallpaper: &Wallpaper,
+    graphics: &Graphics,
+    target: &Target,
+) -> Result<(Film, gst::Element)> {
+    let source = source(Path::new(&wallpaper.file))?;
+    let Drawing {
+        mut chain,
+        limit,
+        entry,
+        paint,
+    } = drawing(wallpaper, graphics, target.size)?;
+    let smooth = Smooth::new(most(graphics));
+    chain.push(smooth.clone().upcast());
+    let sink = make("glimagesinkelement")?;
+    sink.set_property("ignore-alpha", false);
+    sink.set_property("force-aspect-ratio", false); // the shader fits it already
+    chain.push(sink.clone());
+    pipeline.add(&source)?;
+    pipeline.add_many(&chain)?;
+    gst::Element::link_many(&chain)?;
+    // Decoding ahead with a queue here would double the work of the processor: the graphics card's driver waits actively.
+    let way_in = chain[0].static_pad("sink").context("There is no way in")?;
+    close_gap(&way_in);
+    join(&source, way_in);
+
+    let overlay = (sink.dynamic_cast_ref::<gst_video::VideoOverlay>())
+        .context("glimagesink can't draw into the desktop")?;
+    // SAFETY: the surface belongs to the connection that GStreamer gets, and `Screen` keeps it until the player is gone.
+    unsafe { overlay.set_window_handle(target.surface.id().as_ptr() as usize) };
+    let (width, height) = target.size;
+    overlay.set_render_rectangle(0, 0, width as i32, height as i32)?;
+
     let film = Film {
         pipeline,
         paint,

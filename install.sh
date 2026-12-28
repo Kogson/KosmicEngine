@@ -56,9 +56,11 @@ else
 	[ -n "${KOSMIC:-}" ] || grep -qx kosmicengine "$kosmic/parts" || echo kosmicengine >>"$kosmic/parts"
 fi
 sed "s|@DIR@|$app|" kosmicengine.service >"$units/kosmicengine.service"
+cp kosmicengine.path "$units/kosmicengine.path"
 systemctl --user daemon-reload
 systemctl --user enable kosmicengine
 systemctl --user restart kosmicengine
+systemctl --user enable --now kosmicengine.path
 
 [ -z "${KOSMIC:-}" ] || exit 0
 echo

@@ -11,11 +11,12 @@ use std::{
     collections::HashSet,
     io::Write,
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cosmic_config::{Config, ConfigSet, CosmicConfigEntry};
 
 use gst_gl_wayland::GLDisplayWayland;
@@ -27,6 +28,8 @@ use kosmicengine::{
 use player::Player;
 use screen::Screen;
 
+/// The last change of a look is so long ago when COSMIC gets a picture with it. Someone may still move a slider.
+const STILL_AFTER: Duration = Duration::from_secs(1);
 const POWER: &str = "/sys/class/power_supply";
 /// The same wallpaper with another look
 const QUICK_FADE: Duration = Duration::from_millis(200);
@@ -50,6 +53,7 @@ fn main() -> Result<()> {
             println!("{}", if moving { "moving" } else { "still" });
             Ok(())
         }
+        ["--still", id, width, height] => still(id, (width.parse()?, height.parse()?)),
         ["--seamless", file] => {
             println!("{}", player::seamless(Path::new(file))?);
             Ok(())
@@ -58,7 +62,7 @@ fn main() -> Result<()> {
         ["--smooth", id] => fps::make(id),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
         ),
     }
 }
@@ -275,7 +279,16 @@ fn on_battery(supplies: &Path) -> bool {
 }
 
 fn serve() -> Result<()> {
+    if !screen::find_desktop() {
+        // No error: `kosmicengine.path` starts it again when there is one.
+        println!("There is no desktop to show a wallpaper on");
+        return Ok(());
+    }
     let config = config()?;
+    gst::init()?;
+    if !read(&config).graphics.processor {
+        std::thread::spawn(player::load_decoders);
+    }
     let mut stage = Stage::new()?;
     let ringer = stage.ringer.try_clone()?;
     ringer.set_nonblocking(true)?; // when it is full, it rings already
@@ -290,6 +303,7 @@ fn serve() -> Result<()> {
     let mut broken = HashSet::new();
     let mut shown: Option<Wallpaper> = None;
     let mut paused = None; // not known for new players
+    let mut below = Below::default();
     loop {
         if !settings.on || settings.list.is_empty() {
             if shown.take().is_some() || before.exists() {
@@ -354,6 +368,13 @@ fn serve() -> Result<()> {
         // Without this, an overdue change would make it spin until the game is over.
         let left = clock.left(awake);
         let mut time = (on && !left.is_zero()).then_some(left);
+        if let Some(now) = &shown {
+            match below.follow(now, awake, &stage) {
+                Ok(Some(soon)) => time = Some(time.map_or(soon, |time| time.min(soon))),
+                Ok(None) => {}
+                Err(err) => eprintln!("COSMIC's picture stays as it was: {err:#}"),
+            }
+        }
         if on && settings.graphics.pause_battery {
             time = Some(time.map_or(LOOK_AT_BATTERY, |time| time.min(LOOK_AT_BATTERY)));
         }
@@ -383,6 +404,89 @@ fn serve() -> Result<()> {
             }
         }
     }
+}
+
+/// Makes the picture with the look that COSMIC shows below this wallpaper. The service lets another process do that: what
+/// the graphics card needs for it would stay with the service.
+fn still(id: &str, screen: (u32, u32)) -> Result<()> {
+    let settings = read(&config()?);
+    let wallpaper = settings.list.iter().find(|wallpaper| wallpaper.id == id);
+    let wallpaper = wallpaper.context("There is no such wallpaper")?;
+    let Some(to) = wallpaper.still() else {
+        return Ok(());
+    };
+    let new = to.with_extension("new");
+    player::still(wallpaper, screen, &new)?;
+    Ok(std::fs::rename(new, to)?)
+}
+
+/// Keeps COSMIC's picture below the wallpaper like the wallpaper: after logging in it is all there is until the video plays.
+#[derive(Default)]
+struct Below {
+    shown: Option<PathBuf>,
+    wanted: Option<PathBuf>,
+    /// When it was wanted first
+    since: Duration,
+    asked: bool,
+}
+
+impl Below {
+    /// Tells when to come back.
+    fn follow(
+        &mut self,
+        now: &Wallpaper,
+        awake: Duration,
+        stage: &Stage,
+    ) -> Result<Option<Duration>> {
+        let (wanted, picture) = (now.still(), now.picture());
+        if self.wanted != wanted {
+            (self.since, self.asked) = (awake, false);
+            self.wanted = wanted;
+        }
+        if self.wanted.as_ref().is_none_or(|wanted| *wanted == picture) {
+            if self.shown.as_ref() != Some(&picture) {
+                Background::of(&picture).apply(&cosmic())?;
+                forget_others(&picture)?;
+                self.shown = Some(picture);
+            }
+            return Ok(None);
+        }
+        let left = (self.since + STILL_AFTER).saturating_sub(awake);
+        // shortcut: for the first screen. Others of another shape show a bit more or less until the video plays.
+        let screen = stage.screen.surfaces()?.first().map(|target| target.size);
+        if self.asked || !left.is_zero() {
+            return Ok((!self.asked).then_some(left));
+        }
+        if let Some((width, height)) = screen {
+            self.asked = true;
+            let mut ringer = stage.ringer.try_clone()?;
+            let mut make = Command::new("/proc/self/exe");
+            make.args(["--still", &now.id, &width.to_string(), &height.to_string()]);
+            let mut make = make.spawn()?;
+            std::thread::spawn(move || {
+                let _ = make.wait();
+                let _ = ringer.write(&[1]);
+            });
+        }
+        Ok(None)
+    }
+}
+
+/// Removes the pictures with the looks from before.
+fn forget_others(picture: &Path) -> Result<()> {
+    let Some(folder) = picture.parent() else {
+        return Ok(());
+    };
+    for file in std::fs::read_dir(folder)?.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.strip_prefix("look-").and_then(|rest| rest.get(..16)))
+            .is_some_and(|hash| hash.bytes().all(|letter| letter.is_ascii_hexdigit()));
+        if ours && file.path() != picture {
+            std::fs::remove_file(file.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// `now` is what is shown already.

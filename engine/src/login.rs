@@ -48,7 +48,10 @@ pub fn leave(mut settings: Settings, folder: &Path, state: &Path) -> io::Result<
     fs::create_dir(&files)?;
     let file = PathBuf::from(&wallpaper.file);
     let there = |file: &Path| files.join(file.file_name().unwrap_or_default());
-    for file in [&file, &wallpaper.picture()] {
+    // The login screen has its own copy of the service. An older one only knows the picture from the file.
+    let plain = file.with_file_name("picture.jpg");
+    let plain = plain.is_file().then_some(plain);
+    for file in [&file, &wallpaper.picture()].into_iter().chain(&plain) {
         // A second name for the same file is there at once and takes no space.
         if !there(file).exists() {
             fs::hard_link(file, there(file)).or_else(|_| fs::copy(file, there(file)).map(drop))?;
@@ -112,6 +115,14 @@ mod tests {
             0o644
         );
         assert_eq!(read(&state), before.replace("/sea.jpg", CLEAR));
+
+        // With a look there is another picture. An older login screen only knows the first one.
+        settings.list[0].look.hue = 0.5;
+        let still = settings.list[0].still().unwrap();
+        fs::write(&still, "green").unwrap();
+        leave(settings.clone(), &folder, &state).unwrap();
+        assert_eq!(read(&left().shown().unwrap().picture()), "green");
+        assert_eq!(read(&folder.join("files/picture.jpg")), "picture.jpg");
 
         // Switched off, COSMIC's own picture stays, and nothing of ours does.
         fs::write(&state, before).unwrap();

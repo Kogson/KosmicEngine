@@ -6,6 +6,7 @@ pub mod background;
 pub mod login;
 
 use std::{
+    hash::{DefaultHasher, Hash, Hasher},
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
@@ -261,17 +262,30 @@ impl Wallpaper {
 
     /// A picture that is shown as it is needs no player: COSMIC does that already, for nothing.
     pub fn needs_player(&self) -> bool {
+        self.moving || self.still().is_some()
+    }
+
+    /// Where the picture with this look belongs. `None` if the look changes nothing in a picture.
+    pub fn still(&self) -> Option<PathBuf> {
         let normal = Look::default();
-        let still = Look {
+        let look = Look {
             speed: normal.speed,
             loop_fade: normal.loop_fade,
             ..self.look
         };
-        self.moving || still != normal
+        let file = Path::new(&self.file);
+        // COSMIC only notices another picture if it has another name.
+        let mut hash = DefaultHasher::new();
+        (file.file_name(), format!("{look:?}")).hash(&mut hash);
+        let name = format!("look-{:016x}.jpg", hash.finish());
+        (look != normal).then(|| file.with_file_name(name))
     }
 
-    /// What COSMIC shows: below a video, and instead of one when it is a picture
+    /// What COSMIC shows: below a video, and instead of one when it is a picture. With its look, once that is made.
     pub fn picture(&self) -> PathBuf {
+        if let Some(still) = self.still().filter(|still| still.is_file()) {
+            return still;
+        }
         let file = Path::new(&self.file);
         let ending = file.extension().unwrap_or_default();
         if !self.moving && PICTURES.iter().any(|picture| ending == *picture) {
@@ -403,6 +417,27 @@ mod tests {
         assert!(!wallpaper.needs_player());
         wallpaper.look.vignette = 0.1;
         assert!(wallpaper.needs_player());
+    }
+
+    #[test]
+    fn every_look_has_a_picture_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("kosmicengine-look-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut wallpaper = settings(&["1"]).list.remove(0);
+        wallpaper.file = folder.join("wallpaper.mp4").to_string_lossy().into();
+        (wallpaper.look.speed, wallpaper.look.loop_fade) = (0.5, 0.0); // nobody sees these in a picture
+        assert_eq!(wallpaper.still(), None);
+        wallpaper.look.hue = 0.3;
+        let green = wallpaper.still().unwrap();
+        assert_eq!(green.parent(), Some(&*folder));
+        assert_eq!(wallpaper.picture(), folder.join("picture.jpg")); // until it is made
+        std::fs::write(&green, "").unwrap();
+        assert_eq!(wallpaper.picture(), green);
+        wallpaper.look.speed = 2.0;
+        assert_eq!(wallpaper.picture(), green);
+        wallpaper.look.hue = 0.6;
+        assert_ne!(wallpaper.still(), Some(green));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

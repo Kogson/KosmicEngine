@@ -4,9 +4,10 @@
 
 use std::{
     collections::HashSet,
-    ffi::c_void,
+    ffi::{OsString, c_void},
     io::Read,
     os::{fd::AsFd, unix::net::UnixStream},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -151,6 +152,31 @@ pub struct Screen {
     connection: Connection,
     queue: EventQueue<State>,
     state: State,
+    /// How long the next [`Screen::listen`] may take
+    patience: Duration,
+}
+
+const PATIENCE: Duration = Duration::from_millis(200);
+/// Started by `kosmicengine.path`, the service is there before COSMIC's own wallpaper. That would come above the video,
+/// which had to start again.
+const PATIENCE_AT_LOGIN: Duration = Duration::from_millis(1500);
+
+/// `kosmicengine.path` starts the service as soon as COSMIC's socket is there. COSMIC only says how it is called when it is
+/// ready, most of a second later. Has to run before there are other threads. Tells whether there is a desktop.
+pub fn find_desktop() -> bool {
+    let folder = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default());
+    let answers = |name: &OsString| UnixStream::connect(folder.join(name)).is_ok();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| answers(&name)) {
+        return true;
+    }
+    let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+    let mut names = files.map(|file| file.file_name());
+    let found = names.find(|name| name.to_string_lossy().starts_with("wayland-") && answers(name));
+    if let Some(name) = &found {
+        // SAFETY: nothing else runs yet that could read it.
+        unsafe { std::env::set_var("WAYLAND_DISPLAY", name) };
+    }
+    found.is_some()
 }
 
 impl Screen {
@@ -190,6 +216,10 @@ impl Screen {
             connection,
             queue,
             state,
+            patience: match std::env::var_os("TRIGGER_UNIT") {
+                Some(_) => PATIENCE_AT_LOGIN,
+                None => PATIENCE,
+            },
         })
     }
 
@@ -236,8 +266,9 @@ impl Screen {
     fn listen(&mut self) -> Result<()> {
         let (quiet, _ringer) = UnixStream::pair()?;
         let start = Instant::now();
+        let patience = std::mem::replace(&mut self.patience, PATIENCE);
         while self.state.heard < self.state.sheets.len()
-            && let Some(rest) = Duration::from_millis(200).checked_sub(start.elapsed())
+            && let Some(rest) = patience.checked_sub(start.elapsed())
         {
             self.wait(&quiet, Some(rest))?;
         }

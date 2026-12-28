@@ -29,6 +29,8 @@ is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengi
 is "with an icon" "$(cd "$share/icons/hicolor/scalable/apps" && ls)" "io.github.kogson.KosmicEngine.svg"
 is "the entry starts it" "$(sed -n 's/^Exec=//p' "$share/applications/io.github.kogson.KosmicEngine.desktop")" "$app/kosmicengine-settings"
 is "the service starts too" "$(sed -n 's/^ExecStart=//p' "$units/kosmicengine.service")" "$app/kosmicengine"
+is "as soon as the desktop is there" "$(grep -c '^systemctl --user enable --now kosmicengine.path$' "$HOME/log")$(grep -c '^PathExistsGlob=%t/wayland-' "$units/kosmicengine.path")" "11"
+systemd-analyze --user verify "$units/kosmicengine.path" 2>&1 | grep kosmicengine.path && { echo "systemd does not like the path"; exit 1; }
 is "now and after every login" "$(grep -c '^systemctl --user \(enable\|restart\) kosmicengine$' "$HOME/log")" "2"
 for desktop in COSMIC pop:GNOME; do
 	XDG_CURRENT_DESKTOP=$desktop systemd-analyze --user condition "$(grep '^Condition' "$units/kosmicengine.service")" >/dev/null 2>&1 && echo "$desktop"
@@ -42,6 +44,7 @@ mkdir -p "$(dirname "$minutes")" "$(dirname "$video")"; echo 15 >"$minutes"; ech
 install
 is "an update keeps the wallpapers and the timer" "$(cat "$video" "$minutes" | tr '\n' ' ')" "film 15 "
 remove
+is "nothing starts it again" "$(grep -A1 'disable --now kosmicengine.path' "$HOME/log" | tail -1)" "systemctl --user disable --now kosmicengine"
 is "stopped first, then the old wallpaper" "$(grep -A1 'disable --now kosmicengine' "$HOME/log" | tail -1)" "service --restore"
 is "only the wallpapers and settings stay" "$(left)" ".config/cosmic/io.github.kogson.KosmicEngine/v1/minutes .local/share/kosmicengine/wallpapers/1/wallpaper.mp4 "
 is "and it says where" "$(grep -c "$app/wallpapers" "$HOME/out")" "1"
@@ -52,7 +55,7 @@ new_home; install; mkdir "$app/wallpapers"; touch "$app/wallpapers/before.ron" #
 printf '#!/bin/sh\nexit 1\n' >"$app/kosmicengine"
 if "$app/remove.sh" >"$HOME/out" 2>&1; then echo "removed without the old wallpaper"; exit 1; fi
 is "and it says so" "$(grep -c 'nothing was removed' "$HOME/out")" "1"
-is "a wallpaper that can't be brought back removes nothing" "$(entries)$(ls "$app" "$units" | grep -c kosmicengine)" "KosmicEngine 4"
+is "a wallpaper that can't be brought back removes nothing" "$(entries)$(ls "$app" "$units" | grep -c kosmicengine)" "KosmicEngine 5"
 rm "$app/kosmicengine" "$app/wallpapers/before.ron"; remove
 is "removing goes on where it stopped" "$(left)" ""
 new_home; install; printf '#!/bin/sh\nexit 127\n' >"$app/kosmicengine"; remove
