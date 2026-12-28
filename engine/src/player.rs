@@ -270,9 +270,7 @@ pub unsafe fn display(desktop: &Connection) -> Result<GLDisplayWayland> {
 
 /// Don't wait until the screen wants the next picture. One that sleeps or is gone never does, and stopping the player
 /// would wait for it forever. The pictures come at the pace of the video anyway.
-fn never_wait(sink: &gst::Element) -> Result<()> {
-    let context = (sink.property::<Option<gst_gl::GLContext>>("context"))
-        .context("The video is not drawn with OpenGL")?;
+fn never_wait(context: &gst_gl::GLContext) -> Result<()> {
     let (send, result) = mpsc::channel();
     context.thread_add(move |context| {
         let display = context.proc_address("eglGetCurrentDisplay");
@@ -293,6 +291,25 @@ fn never_wait(sink: &gst::Element) -> Result<()> {
         "The screen can't be drawn on without waiting"
     );
     Ok(())
+}
+
+/// GStreamer sets a fence after every step, ten for each picture, and NVIDIA's driver never gives back the last 16 bytes of
+/// one. That was over 30 MB an hour. They are for drawing with several contexts, and a film has only one. GStreamer does
+/// without them where the driver has none, so this takes them out of its table of the driver's functions.
+fn no_fences(context: &gst_gl::GLContext) {
+    /// The size of the table in GStreamer 1.24. It only gets longer.
+    const FUNCTIONS: usize = 371;
+    context.thread_add(|context| {
+        let fence = context.proc_address("glFenceSync");
+        // SAFETY: the table has nothing but functions, and this is the thread that uses it.
+        unsafe {
+            let table = (*context.as_ptr()).gl_vtable.cast::<usize>();
+            let place = (0..FUNCTIONS).find(|i| fence != 0 && *table.add(*i) == fence);
+            if let Some(place) = place {
+                *table.add(place) = 0;
+            }
+        }
+    });
 }
 
 /// The shortest video that fades into itself. A shorter one would not be ready again in time.
@@ -387,7 +404,10 @@ impl Film {
             gst::BusSyncReply::Pass
         });
         wait_for_picture(&film.pipeline, &bus)?;
-        never_wait(&sink)?;
+        let context = (sink.property::<Option<gst_gl::GLContext>>("context"))
+            .context("The video is not drawn with OpenGL")?;
+        never_wait(&context)?;
+        no_fences(&context);
         Ok(film)
     }
 
