@@ -151,7 +151,12 @@ impl Stage {
         })
     }
 
-    fn start(&mut self, wallpaper: &Wallpaper, from: gst::ClockTime) -> Result<Vec<Player>> {
+    /// `from` is where the video starts, and `None` where its picture is, so that it is the picture that starts to move.
+    fn start(
+        &mut self,
+        wallpaper: &Wallpaper,
+        from: Option<gst::ClockTime>,
+    ) -> Result<Vec<Player>> {
         player::decode_with(self.graphics.processor, &mut self.ranks);
         self.screen.show(true)?;
         (self.screen.surfaces()?.iter())
@@ -212,7 +217,7 @@ impl Stage {
         if changed {
             self.players.clear();
             self.screen.renew()?;
-            self.players = self.start(wallpaper, gst::ClockTime::ZERO)?;
+            self.players = self.start(wallpaper, None)?;
             self.players.iter().for_each(Player::settle);
         }
         Ok(changed)
@@ -228,7 +233,7 @@ fn play(files: &[&str]) -> Result<()> {
     };
     for file in files {
         wallpaper.file = file.to_string();
-        let new = stage.start(&wallpaper, gst::ClockTime::ZERO)?;
+        let new = stage.start(&wallpaper, Some(gst::ClockTime::ZERO))?;
         stage.fade_to(new, Duration::from_secs(1))?;
         let shown = Instant::now();
         while let Some(rest) = Duration::from_secs(3).checked_sub(shown.elapsed()) {
@@ -300,6 +305,10 @@ fn serve() -> Result<()> {
                     shown = Some(wanted);
                 }
                 Ok(()) => {
+                    if shown.is_none() {
+                        let time = start.elapsed().as_secs_f32();
+                        println!("{} is there after {time:.1} s", wanted.name);
+                    }
                     clock.last = start.elapsed();
                     paused = None;
                     shown = Some(wanted);
@@ -390,17 +399,33 @@ fn show(
     }
     let picture = wallpaper.picture();
     ensure!(picture.is_file(), "Its picture is gone");
+    let background = Background::of(&picture);
+    // After logging in COSMIC shows the picture of the last wallpaper already.
+    let there = now.is_none() && background.is_there(&cosmic());
     // First the video: if it does not play, the desktop stays as it is.
     let new = if wallpaper.needs_player() {
         let from = same.and_then(|_| stage.players.first().map(Player::position));
-        stage.start(wallpaper, from.unwrap_or_default())?
+        stage.start(
+            wallpaper,
+            if there {
+                None
+            } else {
+                Some(from.unwrap_or_default())
+            },
+        )?
     } else {
         Vec::new()
     };
     background::remember(&cosmic(), before)?;
-    Background::of(&picture).apply(&cosmic())?;
+    background.apply(&cosmic())?;
     let fade = Duration::from_secs_f32(graphics.fade);
-    stage.fade_to(new, if same.is_some() { QUICK_FADE } else { fade })
+    let quick = same.is_some() || there;
+    stage.fade_to(new, if quick { QUICK_FADE } else { fade })?;
+    // What came during the fade
+    if wallpaper.needs_player() {
+        stage.follow_screens(wallpaper)?;
+    }
+    Ok(())
 }
 
 /// Brings back COSMIC's own wallpaper and switches ours off.

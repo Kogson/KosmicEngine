@@ -564,9 +564,13 @@ impl Film {
     }
 
     /// With SEGMENT, GStreamer says when the video is over instead of stopping, so it goes on without a gap.
-    fn go_to(&self, position: gst::ClockTime) -> Result<(), gst::glib::BoolError> {
+    fn go_to(
+        &self,
+        how: gst::SeekFlags,
+        position: gst::ClockTime,
+    ) -> Result<(), gst::glib::BoolError> {
         let speed = self.paint.lock().unwrap().look.speed;
-        let mut flags = gst::SeekFlags::FLUSH;
+        let mut flags = gst::SeekFlags::FLUSH | how;
         flags.set(gst::SeekFlags::SEGMENT, self.length.is_none());
         seek(&self.pipeline, flags, position, speed)
     }
@@ -603,7 +607,7 @@ impl Player {
     pub fn start(
         wallpaper: &Wallpaper,
         graphics: &Graphics,
-        from: gst::ClockTime,
+        from: Option<gst::ClockTime>,
         target: &Target,
         display: &GLDisplayWayland,
         bell: UnixStream,
@@ -611,7 +615,12 @@ impl Player {
         let open = |other| Film::open(other, wallpaper, graphics, target, display);
         let mut films = vec![open(None)?];
         let length = films[0].pipeline.query_duration::<gst::ClockTime>();
-        let length = length.map_or(0.0, gst::ClockTime::seconds_f32);
+        let length = length.unwrap_or_default();
+        let from = from.map_or_else(
+            || its_picture(length),
+            |from| (gst::SeekFlags::empty(), from),
+        );
+        let length = length.seconds_f32();
         if wallpaper.moving && wallpaper.look.loop_fade > 0.0 && length >= SHORTEST {
             match open(films.first()) {
                 Ok(film) => films.push(film),
@@ -634,12 +643,9 @@ impl Player {
         for (which, film) in player.films.iter_mut().enumerate() {
             film.length = pair.then_some(length);
             film.take_turns(which, player.turns.clone());
-            film.go_to(if which == 0 {
-                from
-            } else {
-                gst::ClockTime::ZERO
-            })
-            .map_err(|_| anyhow!("It can't be played in a loop"))?;
+            let (how, from) = if which == 0 { from } else { START };
+            film.go_to(how, from)
+                .map_err(|_| anyhow!("It can't be played in a loop"))?;
             let bell = bell.try_clone()?;
             film.keep_going(which, player.turns.clone(), player.failed.clone(), bell)?;
         }
@@ -669,7 +675,7 @@ impl Player {
         self.fade(1.0);
         if self.still {
             self.pause(true);
-            let _ = self.films[0].go_to(gst::ClockTime::ZERO);
+            let _ = self.films[0].go_to(START.0, START.1);
         }
     }
 
@@ -688,7 +694,7 @@ impl Player {
             // One that stands still only draws again when it is sent somewhere. One that waits for its turn can't be seen.
             let stands = runs && film.pipeline.current_state() != gst::State::Playing;
             if faster || (other && stands) {
-                let _ = film.go_to(film.position());
+                let _ = film.go_to(gst::SeekFlags::empty(), film.position());
             }
         }
     }
@@ -721,6 +727,13 @@ impl Drop for Player {
         let films = std::mem::take(&mut self.turns.lock().unwrap().films);
         drop(films);
     }
+}
+
+const START: (gst::SeekFlags, gst::ClockTime) = (gst::SeekFlags::empty(), gst::ClockTime::ZERO);
+
+/// Where in a video the picture is that COSMIC shows. The first ones are often black.
+fn its_picture(length: gst::ClockTime) -> (gst::SeekFlags, gst::ClockTime) {
+    (gst::SeekFlags::KEY_UNIT, length / 4)
 }
 
 fn seek(
@@ -774,8 +787,11 @@ pub fn picture(file: &Path, to: &Path) -> Result<bool> {
         let length = (pipeline.query_duration::<gst::ClockTime>())
             .filter(|length| *length > gst::ClockTime::from_mseconds(100));
         if let Some(length) = length {
-            let flags = gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT;
-            if pipeline.seek_simple(flags, length / 4).is_ok() {
+            let (how, at) = its_picture(length);
+            if pipeline
+                .seek_simple(gst::SeekFlags::FLUSH | how, at)
+                .is_ok()
+            {
                 wait_for_picture(&pipeline, &bus)?;
             }
         }

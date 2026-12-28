@@ -3,6 +3,7 @@
 //! A see-through surface behind the windows of every screen, for the player to draw into.
 
 use std::{
+    collections::HashSet,
     ffi::c_void,
     io::Read,
     os::{fd::AsFd, unix::net::UnixStream},
@@ -11,7 +12,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use cosmic_client_toolkit::{
-    cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as Is,
+    cosmic_protocols::{
+        overlap_notify::v1::client::{
+            zcosmic_overlap_notification_v1::{self, ZcosmicOverlapNotificationV1},
+            zcosmic_overlap_notify_v1::ZcosmicOverlapNotifyV1,
+        },
+        toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as Is,
+    },
     delegate_toplevel_info,
     toplevel_info::{ToplevelInfoHandler, ToplevelInfoState},
 };
@@ -25,13 +32,14 @@ use sctk::{
         ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
         wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     },
+    reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1,
     registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
     registry_handlers,
     shell::{
         WaylandSurface,
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
-            LayerSurfaceConfigure,
+            LayerSurfaceConfigure, SurfaceKind,
         },
     },
     shm::{
@@ -41,7 +49,7 @@ use sctk::{
 };
 use wayland_backend::client::ObjectId;
 use wayland_client::{
-    Connection, EventQueue, Proxy, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     globals::registry_queue_init,
     protocol::{
         wl_output::{Transform, WlOutput},
@@ -95,6 +103,8 @@ struct Sheet {
     output: WlOutput,
     layer: LayerSurface,
     viewport: WpViewport,
+    /// Tells what else is there.
+    others: Option<ZcosmicOverlapNotificationV1>,
     /// In the units of the desktop
     size: Option<(u32, u32)>,
     pixels: (u32, u32),
@@ -103,8 +113,14 @@ struct Sheet {
 impl Drop for Sheet {
     fn drop(&mut self) {
         self.viewport.destroy();
+        if let Some(others) = &self.others {
+            others.destroy();
+        }
     }
 }
+
+/// What we call our surfaces
+const NAME: &str = "kosmicengine";
 
 struct State {
     registry: RegistryState,
@@ -112,6 +128,7 @@ struct State {
     compositor: CompositorState,
     layers: LayerShell,
     viewporter: SimpleGlobal<WpViewporter, 1>,
+    overlaps: SimpleGlobal<ZcosmicOverlapNotifyV1, 1>,
     shm: Shm,
     windows: ToplevelInfoState,
     /// One see-through pixel, stretched over the screen. Without content of its own a surface shows no video either.
@@ -120,8 +137,10 @@ struct State {
     shown: bool,
     sheets: Vec<Sheet>,
     changed: bool,
-    /// A screen came
+    /// A screen came, or a wallpaper of someone else
     added: bool,
+    /// The other wallpapers so far. The last one that came is on top.
+    known: HashSet<String>,
 }
 
 pub struct Screen {
@@ -146,6 +165,7 @@ impl Screen {
             layers: LayerShell::bind(&globals, &qh)
                 .context("This desktop has no room for a wallpaper")?,
             viewporter: SimpleGlobal::bind(&globals, &qh)?,
+            overlaps: SimpleGlobal::bind(&globals, &qh)?,
             shm,
             windows: ToplevelInfoState::try_new(&registry, &qh).context("This is not COSMIC")?,
             registry,
@@ -155,6 +175,7 @@ impl Screen {
             sheets: Vec::new(),
             changed: false,
             added: false,
+            known: HashSet::new(),
         };
         // The screens, and what is on them
         queue.roundtrip(&mut state)?;
@@ -175,13 +196,19 @@ impl Screen {
         if self.state.shown != shown {
             self.state.shown = shown;
             self.state.sheets.clear();
-            if shown {
+            // Another wallpaper that we hear of for the first time may have come just after ours. The next try is above it.
+            let mut known = usize::MAX;
+            while shown && known != self.state.known.len() {
+                known = self.state.known.len();
+                self.state.sheets.clear();
                 let qh = self.queue.handle();
                 for output in self.state.outputs.outputs() {
                     self.state.cover(&qh, output)?;
                 }
-                // The desktop answers with their sizes.
-                self.queue.roundtrip(&mut self.state)?;
+                // The desktop answers with their sizes, and then with what else is there.
+                for _ in 0..3 {
+                    self.queue.roundtrip(&mut self.state)?;
+                }
             }
             self.state.changed = false;
             self.state.added = false;
@@ -190,7 +217,7 @@ impl Screen {
         Ok(())
     }
 
-    /// After a screen came, all of them get new surfaces: COSMIC's own wallpaper may have come after ours and cover it.
+    /// After a screen or another wallpaper came, all of them get new surfaces: COSMIC's own may cover ours now.
     /// Nothing may play on the old ones any more.
     pub fn renew(&mut self) -> Result<()> {
         if self.state.added {
@@ -287,10 +314,13 @@ impl State {
     fn cover(&mut self, qh: &QueueHandle<Self>, output: WlOutput) -> Result<()> {
         let surface = self.compositor.create_surface(qh);
         let viewport = self.viewporter.get()?.get_viewport(&surface, qh, ());
-        let name = Some("kosmicengine");
-        let layer =
-            self.layers
-                .create_layer_surface(qh, surface, Layer::Background, name, Some(&output));
+        let layer = self.layers.create_layer_surface(
+            qh,
+            surface,
+            Layer::Background,
+            Some(NAME),
+            Some(&output),
+        );
         layer.set_anchor(Anchor::all());
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -301,6 +331,7 @@ impl State {
             output,
             layer,
             viewport,
+            others: None,
             size: None,
             pixels: (0, 0),
         });
@@ -325,7 +356,7 @@ impl LayerShellHandler for State {
     fn configure(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _: u32,
@@ -346,9 +377,39 @@ impl LayerShellHandler for State {
             }
             layer.wl_surface().damage_buffer(0, 0, 1, 1);
             layer.commit();
+            if let (None, Ok(overlaps), SurfaceKind::Wlr(layer)) =
+                (&sheet.others, self.overlaps.get(), layer.kind())
+            {
+                sheet.others = Some(overlaps.notify_on_overlap(layer, qh, ()));
+            }
             let pixels = pixels_on(&self.outputs, &sheet.output, (width, height));
             self.changed |= sheet.size.replace((width, height)) != Some((width, height));
             self.changed |= std::mem::replace(&mut sheet.pixels, pixels) != pixels;
+        }
+    }
+}
+
+/// COSMIC starts its own wallpaper about when it starts us, and starts it again if it ends.
+impl Dispatch<ZcosmicOverlapNotificationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZcosmicOverlapNotificationV1,
+        event: zcosmic_overlap_notification_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zcosmic_overlap_notification_v1::Event::LayerEnter {
+            identifier,
+            namespace,
+            layer: WEnum::Value(zwlr_layer_shell_v1::Layer::Background),
+            ..
+        } = event
+            && namespace != NAME
+            && state.known.insert(identifier)
+        {
+            state.changed = true;
+            state.added = true;
         }
     }
 }
@@ -468,6 +529,7 @@ delegate_output!(State);
 delegate_registry!(State);
 delegate_shm!(State);
 delegate_simple!(State, WpViewporter, 1);
+delegate_simple!(State, ZcosmicOverlapNotifyV1, 1);
 delegate_toplevel_info!(State);
 wayland_client::delegate_noop!(State: ignore WpViewport);
 

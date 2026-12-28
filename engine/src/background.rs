@@ -47,6 +47,11 @@ impl Background {
         Ok(Self { files })
     }
 
+    /// Whether COSMIC shows this one already
+    pub fn is_there(&self, cosmic: &Path) -> bool {
+        Self::now(cosmic).is_ok_and(|now| now == *self)
+    }
+
     fn load(file: &Path) -> io::Result<Self> {
         let mut background: Self = ron::from_str(&fs::read_to_string(file)?)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -223,6 +228,17 @@ mod tests {
             .iter()
             .filter(|(file, text)| was.get(*file) != Some(text));
         assert!(changed.all(|(file, _)| file.to_str().unwrap().contains(".CosmicBackground.")));
+    }
+
+    #[test]
+    fn knows_whether_it_is_there_already() {
+        let desktop = Desktop::new();
+        assert!(!sea().is_there(&desktop.0));
+        sea().apply(&desktop.0).unwrap();
+        assert!(sea().is_there(&desktop.0));
+        assert!(!Background::of(Path::new("/other.jpg")).is_there(&desktop.0));
+        desktop.write(LIGHT, "someone picked another one");
+        assert!(!sea().is_there(&desktop.0));
     }
 
     #[test]
