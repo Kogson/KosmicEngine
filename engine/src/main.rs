@@ -4,6 +4,7 @@
 
 mod player;
 mod screen;
+mod smooth;
 
 use std::{
     collections::HashSet,

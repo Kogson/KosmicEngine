@@ -27,7 +27,7 @@ use kosmicengine::{Fit, Graphics, Look, Wallpaper};
 use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_client::{Connection, Proxy};
 
-use crate::screen::Target;
+use crate::{screen::Target, smooth::Smooth};
 
 /// The start of every shader. `scaled` makes a picture larger or smaller in one direction, from up to 31 of its pixels
 /// (Lanczos), which keeps lines sharp and small patterns calm.
@@ -140,14 +140,15 @@ void main() {
     gl_FragColor = vec4(sum / 16.0, 1.0);
 }";
 
-/// Blurs in one direction.
+/// Blurs in one direction. `wide` is one standard deviation, in steps. A step is a whole pixel for as long as possible,
+/// because everything between two pixels is blurred already.
 const BLUR: &str = "
-uniform float step_x, step_y;
+uniform float step_x, step_y, wide;
 void main() {
     vec3 sum = vec3(0.0);
     float all = 0.0;
     for (int i = -12; i <= 12; i++) {
-        float far = float(i) / 4.0; // the outermost ones are 3 standard deviations away
+        float far = float(i) / wide;
         float weight = exp(-0.5 * far * far);
         sum += texture2D(tex, v_texcoord + float(i) * vec2(step_x, step_y)).rgb * weight;
         all += weight;
@@ -156,8 +157,9 @@ void main() {
 }";
 /// How far the strongest blur reaches, as a part of the picture's height
 const BLUR_REACH: f32 = 0.06;
-/// The blur is made in a picture this much smaller than the screen.
-const BLUR_SHRINKS: u32 = 4;
+/// So many pixels of its picture are one standard deviation of a blur, up to twice as many. With fewer, making that
+/// picture smaller would blur more than the blur itself.
+const BLUR_PIXELS: f32 = 4.0;
 
 /// The part of the video that is seen, as a fraction of its width and height. More than 1 leaves a gap next to it.
 fn seen(video: (u32, u32), screen: (u32, u32), look: &Look) -> (f32, f32) {
@@ -171,14 +173,32 @@ fn seen(video: (u32, u32), screen: (u32, u32), look: &Look) -> (f32, f32) {
     (width / look.zoom, height / look.zoom)
 }
 
+/// The size of the picture that gets blurred: all the pixels that can be seen for a gentle blur, a quarter of them in
+/// each direction for a strong one.
+fn blurred(video: (u32, u32), screen: (u32, u32), look: &Look) -> (u32, u32) {
+    let seen = seen(video, screen, look);
+    let whole = (screen.0 as f32 / seen.0, screen.1 as f32 / seen.1);
+    let shrink = match look.blur * BLUR_REACH / 3.0 * whole.1 / BLUR_PIXELS {
+        ..1.0 => 1.0,
+        ..2.0 => 2.0,
+        _ => 4.0,
+    };
+    let size = |whole: f32, video: u32| ((whole / shrink).round() as u32).clamp(1, video.max(1));
+    (size(whole.0, video.0), size(whole.1, video.1))
+}
+
 /// What the shaders of one screen need to know.
 struct Paint {
     /// Make it as wide and as high as the screen
     shaders: [gst::Element; 2],
     /// Shrinks it, and blurs it to the side and downwards. Empty without a blur.
     blur: Vec<gst::Element>,
+    /// Say how large the pictures of `blur` and of the first of `shaders` are
+    sizes: Vec<gst::Element>,
     /// With square pixels
     video: (u32, u32),
+    /// As it is in the file
+    real: (u32, u32),
     /// The pixels that `shaders` get
     pixels: (u32, u32),
     /// And those they make of it
@@ -190,8 +210,19 @@ struct Paint {
 }
 
 impl Paint {
-    fn set(&self) {
+    fn set(&mut self) {
         let look = &self.look;
+        let pixels = match self.blur.as_slice() {
+            [] => self.real,
+            _ => blurred(self.video, self.screen, look),
+        };
+        if self.pixels != pixels {
+            self.pixels = pixels;
+            let (wide, blur) = self.sizes.split_last().expect("fill makes them");
+            blur.iter().for_each(|only| resize(only, pixels));
+            // Left to itself, GStreamer would already make it as high as the screen here, and badly.
+            resize(wide, (self.screen.0, pixels.1));
+        }
         let (seen_x, seen_y) = seen(self.video, self.screen, look);
         let on = |on: bool| if on { 1.0_f32 } else { 0.0 };
         let uniforms = gst::Structure::builder("uniforms")
@@ -220,19 +251,32 @@ impl Paint {
             shader.set_property("uniforms", &uniforms);
         }
 
-        let down = look.blur * BLUR_REACH / 12.0;
-        let side = down * self.video.1 as f32 / self.video.0 as f32;
-        // A quarter of a pixel in the smaller picture
-        let small = |pixels: u32| 0.25 / pixels as f32;
+        // A quarter of a pixel in the smaller picture, and nothing if it is not smaller
+        let shrink = |pixels: u32, video: u32| {
+            let same = pixels as f32 / video.max(1) as f32;
+            0.25 / pixels as f32 * (1.0 - same * same).max(0.0).sqrt()
+        };
+        // How far a step goes, and how many of them are one standard deviation
+        let blur = |pixels: u32, video: u32| {
+            let wide = look.blur * BLUR_REACH / 3.0 * self.video.1 as f32 / video.max(1) as f32;
+            let wide = (wide * pixels as f32).max(0.01);
+            let step = (wide / 4.0).max(1.0);
+            (step / pixels as f32, wide / step)
+        };
+        let (width, height) = pixels;
+        let (side, side_wide) = blur(width, self.video.0);
+        let (down, down_wide) = blur(height, self.video.1);
+        let shrink = (shrink(width, self.video.0), shrink(height, self.video.1));
         let steps = [
-            (small(self.pixels.0), small(self.pixels.1)),
-            (side, 0.0),
-            (0.0, down),
+            (shrink.0, shrink.1, 1.0),
+            (side, 0.0, side_wide),
+            (0.0, down, down_wide),
         ];
-        for (shader, (step_x, step_y)) in self.blur.iter().zip(steps) {
+        for (shader, (step_x, step_y, wide)) in self.blur.iter().zip(steps) {
             let uniforms = gst::Structure::builder("uniforms")
                 .field("step_x", step_x)
                 .field("step_y", step_y)
+                .field("wide", wide)
                 .build();
             shader.set_property("uniforms", uniforms);
         }
@@ -386,6 +430,8 @@ struct Film {
     paint: Arc<Mutex<Paint>>,
     /// Lets fewer pictures through
     limit: gst::Element,
+    /// Makes more of them for a slow video
+    smooth: Smooth,
     /// Where the pictures come to the graphics card
     entry: gst::Pad,
     /// Seconds of a video that fades into itself. The others go on by themselves.
@@ -630,7 +676,9 @@ impl Player {
     /// Changes what can change while it plays. For the rest, see [`Player::fits`].
     pub fn change(&self, look: &Look, graphics: &Graphics) {
         for (film, runs) in self.films.iter().zip(self.running()) {
-            film.limit.set_property("max-rate", most(graphics));
+            film.limit
+                .set_property("max-rate", in_video(most(graphics), look.speed));
+            film.smooth.limit(most(graphics));
             let mut paint = film.paint.lock().unwrap();
             let faster = paint.look.speed != look.speed;
             let other = paint.look != *look;
@@ -696,6 +744,11 @@ fn most(graphics: &Graphics) -> i32 {
         Graphics::MOST_FPS.. => i32::MAX,
         fps => fps as i32,
     }
+}
+
+/// The same limit for a second of the video, which takes longer or shorter than a real one
+fn in_video(most: i32, speed: f32) -> i32 {
+    (most as f32 / speed).round() as i32
 }
 
 /// Saves one picture of a wallpaper, from a quarter into it if it is a video. Tells whether it moves.
@@ -998,7 +1051,7 @@ fn fill(
     }
     let limit = make("videorate")?;
     limit.set_property("drop-only", true);
-    limit.set_property("max-rate", most(graphics));
+    limit.set_property("max-rate", in_video(most(graphics), wallpaper.look.speed));
     let upload = make("glupload")?;
     chain.extend([limit.clone(), upload.clone(), make("glcolorconvert")?]);
 
@@ -1010,19 +1063,21 @@ fn fill(
     let (width, height) = target.size;
     let part = |pixels: u32| ((pixels as f32 * graphics.resolution) as u32).max(1);
     let screen = (part(width), part(height));
-    let smaller = |pixels: u32| (pixels / BLUR_SHRINKS).max(1);
-    let small = (smaller(screen.0), smaller(screen.1));
-    let mut blur = Vec::new();
+    let (mut blur, mut sizes) = (Vec::new(), Vec::new());
     if wallpaper.look.blur > 0.0 {
         for code in [SHRINK, BLUR, BLUR] {
-            let [shader, only] = draw(code, small)?;
+            let [shader, only] = draw(code, screen)?;
             blur.push(shader.clone());
+            sizes.push(only.clone());
             chain.extend([shader, only]);
         }
     }
-    let [wide, only_wide] = draw(WIDTH, (screen.0, small.1))?;
+    let [wide, only_wide] = draw(WIDTH, screen)?;
     let [high, only_high] = draw(SHADER, screen)?;
-    chain.extend([wide.clone(), only_wide.clone(), high.clone(), only_high]);
+    sizes.push(only_wide.clone());
+    chain.extend([wide.clone(), only_wide, high.clone(), only_high]);
+    let smooth = Smooth::new(most(graphics));
+    chain.push(smooth.clone().upcast());
     let sink = make("glimagesinkelement")?;
     sink.set_property("ignore-alpha", false);
     sink.set_property("force-aspect-ratio", false); // the shader fits it already
@@ -1044,8 +1099,10 @@ fn fill(
     let paint = Arc::new(Mutex::new(Paint {
         shaders: [wide, high],
         blur,
+        sizes,
         video: target.size,
-        pixels: small,
+        real: target.size,
+        pixels: (0, 0),
         screen,
         look: wallpaper.look,
         fade: 0.0,
@@ -1069,12 +1126,7 @@ fn fill(
         if let Some((width, height, ratio)) = size {
             let mut paint = known.lock().unwrap();
             paint.video = ((f64::from(width) * ratio) as u32, height);
-            if paint.blur.is_empty() {
-                paint.pixels = (width, height);
-                // Left to itself, GStreamer would already make it as high as the screen here, and badly.
-                let exactly = drawn((screen.0, height)).parse::<gst::Caps>();
-                only_wide.set_property("caps", exactly.expect("the same as before"));
-            }
+            paint.real = (width, height);
             paint.set();
         }
         gst::PadProbeReturn::Ok
@@ -1083,6 +1135,7 @@ fn fill(
         pipeline,
         paint,
         limit,
+        smooth,
         entry,
         length: None,
         looping: None,
@@ -1098,10 +1151,17 @@ fn drawn((width, height): (u32, u32)) -> String {
     )
 }
 
+fn resize(only: &gst::Element, size: (u32, u32)) {
+    let caps = drawn(size).parse::<gst::Caps>();
+    only.set_property("caps", caps.expect("it was fine with another size"));
+}
+
 /// Lets only this kind of picture through, so the ones before it have to make it.
 fn only(caps: &str) -> Result<gst::Element> {
     Ok(gst::ElementFactory::make("capsfilter")
         .property("caps", caps.parse::<gst::Caps>()?)
+        // After `resize`, the picture that is on its way still has the old size.
+        .property_from_str("caps-change-mode", "delayed")
         .build()?)
 }
 
@@ -1128,6 +1188,28 @@ mod tests {
             ..look
         };
         assert_eq!(seen(phone, screen, &near), (0.5, 0.5));
+    }
+
+    #[test]
+    fn a_gentle_blur_keeps_the_pixels() {
+        let (video, screen) = ((3840, 2160), (2560, 1440));
+        let size = |blur| {
+            let look = Look {
+                blur,
+                ..Look::default()
+            };
+            blurred(video, screen, &look)
+        };
+        assert_eq!([size(0.01), size(0.13)], [screen; 2]);
+        assert_eq!(size(0.2), (1280, 720));
+        assert_eq!([size(0.3), size(1.0)], [(640, 360); 2]);
+        // Never more than the video has
+        assert_eq!(blurred((1280, 720), screen, &Look::default()), (1280, 720));
+        let near = Look {
+            zoom: 4.0,
+            ..Look::default()
+        };
+        assert_eq!(blurred(video, screen, &near), video);
     }
 
     /// The pictures of three turns, as (its place in the video, when it is due). And what the decoder hears in the third one
