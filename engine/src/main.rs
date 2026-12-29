@@ -130,6 +130,22 @@ fn give_back() {
     }
 }
 
+/// Every picture goes back and forth between threads about 30 times. With a busy processor each time was a wait, and only a
+/// quarter of the pictures came. A shorter time slice gives each thread its turn sooner, not more of the processor. The
+/// threads and programs that start later get it too.
+fn hurry() {
+    const SLICE: u64 = 100_000; // nanoseconds, the shortest that Linux takes
+    let size = size_of::<libc::sched_attr>() as libc::c_uint;
+    // SAFETY: it only has numbers, and that is what Linux writes there and reads. `size` is its size.
+    unsafe {
+        let mut how: libc::sched_attr = std::mem::zeroed();
+        if libc::syscall(libc::SYS_sched_getattr, 0, &mut how, size, 0) == 0 {
+            how.sched_runtime = SLICE; // before Linux 6.12 this changes nothing
+            libc::syscall(libc::SYS_sched_setattr, 0, &how, 0);
+        }
+    }
+}
+
 /// What is behind the windows right now
 struct Stage {
     // These three end in this order: the players draw with the display, and that uses the connection of the screen.
@@ -286,6 +302,7 @@ fn serve() -> Result<()> {
         println!("There is no desktop to show a wallpaper on");
         return Ok(());
     }
+    hurry();
     let config = config()?;
     gst::init()?;
     if !read(&config).graphics.processor {
