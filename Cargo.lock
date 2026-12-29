@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "kosmicengine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "cosmic-client-toolkit",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "kosmicengine-settings"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "kosmicengine",
