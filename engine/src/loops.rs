@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Saves a video with its loop fade in a copy, so that it takes only one player to show it.
+
+use std::{
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use gst::ClockTime;
+use kosmicengine::Wallpaper;
+
+use crate::{
+    fps::{Output, STEP, cover},
+    player::{SHORTEST, Video, its_picture},
+    screen::Screen,
+};
+
+/// The ones of the graphics card. Where it can write H.265 it can also play it, and nobody waits an hour for the processor.
+/// 10 bits, or skies and fog get stripes.
+const ENCODERS: [&str; 2] = [
+    "cudaupload ! nvcudah265enc preset=p5 tune=high-quality rate-control=cqp qp-i=17 qp-p=19 gop-size=60",
+    // shortcut: never tried, there was no AMD or Intel card. If it fails, the fade stays live.
+    "vah265enc rate-control=cqp qpi=17 qpp=19 qpb=21 key-int-max=60",
+];
+const FORMAT: &str = "format=P010_10LE";
+/// So many bytes stay free on the disk.
+const FREE: u64 = 1 << 30;
+
+fn fade(wallpaper: &Wallpaper) -> f32 {
+    wallpaper.look.loop_fade * wallpaper.look.speed
+}
+
+/// How the name of the copy starts, or `None` if it needs none. After that comes where in the video it starts, in
+/// milliseconds. `screen` is what it has to cover.
+pub fn name(wallpaper: &Wallpaper, screen: (u32, u32)) -> Option<String> {
+    let fade = (fade(wallpaper) * 1000.0).round() as u32;
+    if !wallpaper.moving || fade == 0 {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    (Path::new(&wallpaper.file).file_name(), fade).hash(&mut hash);
+    zoomed(wallpaper, screen).hash(&mut hash);
+    Some(format!("loop-{:016x}-", hash.finish()))
+}
+
+fn zoomed(wallpaper: &Wallpaper, (width, height): (u32, u32)) -> (u32, u32) {
+    let zoomed = |pixels| (pixels as f32 * wallpaper.look.zoom).round() as u32;
+    (zoomed(width), zoomed(height))
+}
+
+/// The copy that is there already, and where in the video it starts
+pub fn find(wallpaper: &Wallpaper, screen: (u32, u32)) -> Option<(PathBuf, ClockTime)> {
+    let name = name(wallpaper, screen)?;
+    let files = fs::read_dir(Path::new(&wallpaper.file).parent()?).ok()?;
+    files.flatten().find_map(|file| {
+        let start = file.file_name();
+        let start = start.to_str()?.strip_prefix(&name)?.strip_suffix(".mp4")?;
+        Some((file.path(), ClockTime::from_mseconds(start.parse().ok()?)))
+    })
+}
+
+/// Deletes the copies with other fades.
+pub fn forget(folder: &Path, keep: Option<&Path>) -> Result<()> {
+    for file in fs::read_dir(folder)?.flatten() {
+        let ours = file.file_name().to_string_lossy().starts_with("loop-");
+        if ours && Some(&*file.path()) != keep {
+            fs::remove_file(file.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the copy of one wallpaper. The service lets another process do that, like the picture with the look.
+pub fn make(id: &str, screen: (u32, u32)) -> Result<()> {
+    rustix::process::nice(19)?;
+    let config = crate::config()?;
+    let look = || {
+        let settings = crate::read(&config);
+        let mut list = settings.list.into_iter().filter(|_| settings.on);
+        list.find(|wallpaper| wallpaper.id == id)
+    };
+    let wallpaper = look().context("There is no such wallpaper")?;
+    let Some(name) = name(&wallpaper, screen) else {
+        return Ok(());
+    };
+    let file = Path::new(&wallpaper.file);
+    let folder = file.parent().context("It has no folder")?;
+    let part = folder.join(format!("{name}0.new"));
+
+    let mut desktop = Screen::new()?;
+    let (_ringer, bell) = UnixStream::pair()?; // nobody rings
+    let mut last = None::<Instant>;
+    let mut go_on = || -> Result<bool> {
+        if last.is_some_and(|last| last.elapsed() < STEP) {
+            return Ok(true);
+        }
+        let since = Instant::now();
+        let mut wait = Duration::ZERO;
+        loop {
+            desktop.wait(&bell, Some(wait))?;
+            let now = look().and_then(|now| self::name(&now, screen));
+            // A game gets the memory of the graphics card back, like from the wallpaper. The service asks again afterwards.
+            if now.as_ref() != Some(&name) || since.elapsed() > crate::LET_GO_AFTER {
+                return Ok(false);
+            }
+            let disk = rustix::fs::statvfs(folder)?;
+            let free = disk.f_bavail * disk.f_frsize;
+            ensure!(free > FREE, "The disk is almost full");
+            if !crate::rests(&desktop) {
+                last = Some(Instant::now());
+                return Ok(true);
+            }
+            wait = STEP;
+        }
+    };
+    let size = zoomed(&wallpaper, screen);
+    let there = |encoder: &str| {
+        let mut words = encoder.split_whitespace();
+        words.any(|word| word.ends_with("h265enc") && gst::ElementFactory::find(word).is_some())
+    };
+    gst::init()?;
+    let mut made = Err(anyhow!("The graphics card has no H.265 encoder"));
+    for encoder in ENCODERS.into_iter().filter(|encoder| there(encoder)) {
+        made = write(file, fade(&wallpaper), size, encoder, &part, &mut go_on);
+        if made.is_ok() {
+            break;
+        }
+    }
+    if let Ok(Some(start)) = made {
+        let copy = folder.join(format!("{name}{}.mp4", start.mseconds()));
+        fs::rename(part, &copy)?;
+        return forget(folder, Some(&copy));
+    }
+    let _ = fs::remove_file(part);
+    made.map(drop)
+}
+
+/// Writes the video from its picture on, once around: its end fades into its start, `fade` seconds long. Tells where in the
+/// video that is, or `None` if it should not go on.
+fn write(
+    file: &Path,
+    fade: f32,
+    screen: (u32, u32),
+    encoder: &str,
+    to: &Path,
+    go_on: &mut dyn FnMut() -> Result<bool>,
+) -> Result<Option<ClockTime>> {
+    let video = Video::open(file, FORMAT)?;
+    ensure!(video.square(), "Its pixels are no squares");
+    let length = video.length.seconds_f64();
+    ensure!(length >= f64::from(SHORTEST), "It is too short");
+    let (width, height) = cover(video.size().context("It has no size")?, screen);
+    let what = format!("{FORMAT}, width={width}, height={height}");
+    let rate = video.rate().filter(|rate| rate.numer() > 0);
+    let rate = rate.map(|rate| f64::from(rate.numer()) / f64::from(rate.denom()));
+    drop(video);
+
+    let video = Video::open(file, &what)?;
+    let mut fade = f64::from(fade).min(length / 4.0);
+    if let Some(rate) = rate {
+        fade = (fade * rate).round().max(1.0) / rate; // so the pictures of the end and the start are due together
+    }
+    let fade = ClockTime::from_seconds_f64(fade);
+    let near = ClockTime::from_seconds_f64(rate.map_or(0.001, |rate| 0.5 / rate));
+    // Here the start of the video begins to come in.
+    let turn = video.length - fade;
+
+    let (how, place) = its_picture(video.length);
+    video.go_to(how, place)?;
+    let mut now = video.next_at()?;
+    // The pictures in the fade are not there alone.
+    if now.as_ref().is_none_or(|(place, _)| *place + near < fade) {
+        video.go_to(gst::SeekFlags::ACCURATE, fade)?;
+        now = video.next_at()?;
+    }
+    let (first, sample) = now.as_ref().context("There is no picture in it")?;
+    let first = *first;
+    let caps = sample.caps_owned().context("It has no format")?;
+    let output = Output::new(to, encoder, &caps)?;
+    let add = |place: ClockTime, mut picture: gst::Buffer| {
+        let data = picture.make_mut();
+        data.set_pts(place - first);
+        data.set_dts(None);
+        output.add(picture)
+    };
+
+    let mut start = None;
+    while let Some((place, sample)) = now {
+        if !go_on()? {
+            return Ok(None);
+        }
+        let mut picture = sample.buffer_owned().context("A picture is empty")?;
+        drop(sample);
+        if place + near >= turn {
+            let inside = place.saturating_sub(turn);
+            let (video, other) = match &mut start {
+                Some(start) => start,
+                start => {
+                    let video = Video::open(file, &what)?;
+                    let other = video.next_at()?.context("There is no picture in it")?;
+                    start.insert((video, other))
+                }
+            };
+            while other.0 + near < inside {
+                *other = video.next_at()?.context("It ends too early")?;
+            }
+            let other = other.1.buffer().context("A picture is empty")?;
+            let part = inside.seconds_f32() / fade.seconds_f32();
+            let mut mixed = picture.make_mut().map_writable()?;
+            mix(&mut mixed, &other.map_readable()?, part)?;
+        }
+        add(place, picture)?;
+        now = video.next_at()?;
+    }
+    drop(video);
+    // Then the start alone, up to where the copy began
+    let (video, _) = start.context("It is shorter than it says")?;
+    while let Some((place, sample)) = video.next_at()?
+        && place + near < first
+    {
+        if !go_on()? {
+            return Ok(None);
+        }
+        add(
+            turn + place,
+            sample.buffer_owned().context("A picture is empty")?,
+        )?;
+    }
+    Ok(output.finish(go_on)?.then_some(first))
+}
+
+/// Puts a part of the other picture into this one, from 0 to 1. They have 16 bits for each number.
+fn mix(picture: &mut [u8], other: &[u8], part: f32) -> Result<()> {
+    if picture.len() != other.len() {
+        bail!("Its pictures have different sizes");
+    }
+    let part = (part.clamp(0.0, 1.0) * 65536.0) as u32;
+    let both = picture
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(other.as_chunks::<2>().0);
+    for (one, two) in both {
+        let sum = u32::from(u16::from_le_bytes(*one)) * (65536 - part)
+            + u32::from(u16::from_le_bytes(*two)) * part;
+        *one = ((sum >> 16) as u16).to_le_bytes();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::Video;
+    use gst::prelude::*;
+    use kosmicengine::Look;
+    use std::fs;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("kosmicengine-loops-{}-{name}", std::process::id());
+            let folder = Self(std::env::temp_dir().join(name));
+            fs::create_dir_all(&folder.0).unwrap();
+            folder
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wallpaper(file: &Path, loop_fade: f32) -> Wallpaper {
+        Wallpaper {
+            file: file.to_str().unwrap().into(),
+            moving: true,
+            look: Look {
+                loop_fade,
+                ..Look::default()
+            },
+            ..Wallpaper::default()
+        }
+    }
+
+    const SCREEN: (u32, u32) = (2560, 1440);
+
+    #[test]
+    fn what_changes_the_copy_changes_its_name() {
+        let normal = wallpaper(Path::new("/a/wallpaper.mp4"), 1.0);
+        let name_of = |change: fn(&mut Wallpaper)| {
+            let mut wallpaper = normal.clone();
+            change(&mut wallpaper);
+            name(&wallpaper, SCREEN)
+        };
+        let first = name_of(|_| {}).unwrap();
+        assert!(
+            first.starts_with("loop-") && first.ends_with('-'),
+            "{first}"
+        );
+        for (what, change) in [
+            ("fade", (|w| w.look.loop_fade = 0.5) as fn(&mut Wallpaper)),
+            ("speed", |w| w.look.speed = 0.5),
+            ("zoom", |w| w.look.zoom = 1.5),
+            ("file", |w| w.file = "/a/smooth.mp4".into()),
+        ] {
+            assert_ne!(name_of(change).unwrap(), first, "{what}");
+        }
+        assert_ne!(name(&normal, (3840, 2160)).unwrap(), first);
+        // The rest is drawn while it plays.
+        let others = name_of(|w| (w.look.hue, w.look.blur, w.look.mirror) = (0.5, 0.5, true));
+        assert_eq!(others.unwrap(), first);
+        assert_eq!(name_of(|w| w.look.loop_fade = 0.0), None);
+        assert_eq!(name_of(|w| w.moving = false), None);
+    }
+
+    #[test]
+    fn finds_the_copy_and_forgets_the_others() {
+        let folder = Folder::new("find");
+        let file = folder.0.join("wallpaper.mp4");
+        let wallpaper = wallpaper(&file, 1.0);
+        assert_eq!(find(&wallpaper, SCREEN), None);
+        let name = name(&wallpaper, SCREEN).unwrap();
+        let copy = folder.0.join(format!("{name}1500.mp4"));
+        let others = ["loop-0123456789abcdef-0.mp4", &format!("{name}1500.new")];
+        for file in [&file, &copy, &folder.0.join("smooth.mp4")] {
+            fs::write(file, "").unwrap();
+        }
+        for other in others {
+            fs::write(folder.0.join(other), "").unwrap();
+        }
+        let found = Some((copy.clone(), ClockTime::from_mseconds(1500)));
+        assert_eq!(find(&wallpaper, SCREEN), found);
+        forget(&folder.0, Some(&copy)).unwrap();
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 3);
+        assert_eq!(find(&wallpaper, SCREEN), found);
+        forget(&folder.0, None).unwrap();
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+        assert!(file.exists());
+    }
+
+    /// 40 pictures in 4 seconds, from dark to bright, with a place to start at every 10
+    fn ramp(to: &Path) {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=source format=time caps=video/x-raw,format=GRAY8,width=64,height=64,framerate=10/1 \
+             ! videoconvert ! video/x-raw,format=I420 ! x265enc key-int-max=10 option-string=crf=1:scenecut=0:open-gop=0 \
+             ! h265parse ! mp4mux ! filesink location={}",
+            to.display()
+        ));
+        let pipeline = pipeline.unwrap().downcast::<gst::Pipeline>().unwrap();
+        let source = pipeline.by_name("source").unwrap();
+        let source = source.downcast::<gst_app::AppSrc>().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        for picture in 0..40_u8 {
+            let mut buffer = gst::Buffer::from_mut_slice(vec![40 + picture * 4; 64 * 64]);
+            let data = buffer.get_mut().unwrap();
+            data.set_pts(ClockTime::from_mseconds(100) * u64::from(picture));
+            data.set_duration(ClockTime::from_mseconds(100));
+            source.push_buffer(buffer).unwrap();
+        }
+        source.end_of_stream().unwrap();
+        let end = [gst::MessageType::Eos, gst::MessageType::Error];
+        let bus = pipeline.bus().unwrap();
+        let end = bus.timed_pop_filtered(ClockTime::from_seconds(20), &end);
+        assert_eq!(end.unwrap().type_(), gst::MessageType::Eos);
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    const ENCODER: &str =
+        "videoconvert ! video/x-raw,format=I420_10LE ! x265enc option-string=crf=1";
+
+    #[test]
+    fn the_copy_goes_around_with_the_end_in_the_start() {
+        let folder = Folder::new("write");
+        let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
+        ramp(&file);
+        let first = write(&file, 0.5, SCREEN, ENCODER, &to, &mut || Ok(true)).unwrap();
+        assert_eq!(first, Some(ClockTime::from_seconds(1)));
+        let video = Video::open(&to, "format=GRAY8").unwrap();
+        assert_eq!(video.length.mseconds(), 3500);
+        assert_eq!(video.size(), Some((64, 64))); // never larger
+        let mut seen = Vec::new();
+        while let Some(picture) = video.next().unwrap() {
+            seen.push(picture.map_readable().unwrap()[64 * 32 + 32]);
+        }
+        // Which picture of the video each one is. The last five fade into the first five.
+        let mixed = |step: usize| {
+            (35 + step) as f32 * (1.0 - step as f32 / 5.0) + step as f32 * (step as f32 / 5.0)
+        };
+        let expected = (10..35)
+            .map(|at| at as f32)
+            .chain((0..5).map(mixed))
+            .chain((5..10).map(|at| at as f32));
+        let expected: Vec<_> = expected.collect();
+        assert_eq!(seen.len(), expected.len());
+        for (at, (seen, expected)) in seen.iter().zip(&expected).enumerate() {
+            let expected = 40.0 + expected * 4.0;
+            assert!(
+                (f32::from(*seen) - expected).abs() < 3.0,
+                "{at}: {seen} is not {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fade_beyond_the_picture_starts_where_the_fade_ends() {
+        let folder = Folder::new("beyond");
+        let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
+        ramp(&file);
+        // The picture is at 1.0 s. There is no more than a quarter for the fade.
+        let first = write(&file, 1.0, SCREEN, ENCODER, &to, &mut || Ok(true)).unwrap();
+        assert_eq!(first, Some(ClockTime::from_seconds(1)));
+        assert_eq!(
+            Video::open(&to, "format=GRAY8").unwrap().length.mseconds(),
+            3000
+        );
+    }
+
+    #[test]
+    fn stops_when_nobody_wants_it() {
+        let folder = Folder::new("stop");
+        let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
+        ramp(&file);
+        assert_eq!(
+            write(&file, 0.5, SCREEN, ENCODER, &to, &mut || Ok(false)).unwrap(),
+            None
+        );
+        assert!(write(&file, 0.5, SCREEN, "nothing", &to, &mut || Ok(true)).is_err());
+    }
+}

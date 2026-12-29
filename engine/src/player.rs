@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{BufReader, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -428,7 +428,7 @@ fn surface(context: &gst_gl::GLContext) -> Option<*mut c_void> {
 }
 
 /// The shortest video that fades into itself. A shorter one would not be ready again in time.
-const SHORTEST: f32 = 1.0;
+pub const SHORTEST: f32 = 1.0;
 /// The next turn starts this many seconds before it is needed.
 const SPARE: f32 = 0.05;
 
@@ -440,6 +440,24 @@ fn loop_fade(look: &Look, length: f32) -> f32 {
 /// How much of the upper film is there. The lower one always is, so together there is never a gap.
 fn part(place: f32, length: f32, fade: f32) -> f32 {
     (place.min(length - place) / fade.max(0.001)).clamp(0.0, 1.0)
+}
+
+/// Where a video starts
+pub enum Begin<'a> {
+    Start,
+    /// Where its picture is, so that it is the picture that starts to move
+    Picture,
+    /// Where this one is, which shows the same video
+    Old(&'a Player),
+}
+
+/// So many seconds a copy gets ready while the video still plays, so that it goes on with the very next picture.
+const READY: f32 = 0.4;
+
+/// `place` in a video that goes around in `turn`. A picture has no time.
+fn around(place: gst::ClockTime, turn: gst::ClockTime) -> gst::ClockTime {
+    let turns = place.nseconds().checked_rem(turn.nseconds());
+    turns.map_or(place, gst::ClockTime::from_nseconds)
 }
 
 /// Which films of a player run
@@ -648,6 +666,9 @@ impl Drop for Film {
 pub struct Player {
     /// Two of them play a video that fades into itself. They take turns, the second one is above the first.
     films: Vec<Film>,
+    /// Where in the video its file starts, see [`Player::start`], and how long that file is
+    first: gst::ClockTime,
+    length: gst::ClockTime,
     turns: Arc<Mutex<Turns>>,
     /// A picture only moves while it fades.
     still: bool,
@@ -656,23 +677,26 @@ pub struct Player {
 
 impl Player {
     /// Starts it see-through, `fade` brings it in. `bell` rings if it breaks later on.
+    /// `copy` has the loop fade in it already and starts at this place of the video. All other places are in the video itself.
     pub fn start(
         wallpaper: &Wallpaper,
+        copy: Option<&(PathBuf, gst::ClockTime)>,
         graphics: &Graphics,
-        from: Option<gst::ClockTime>,
+        from: Begin,
         target: &Target,
         display: &GLDisplayWayland,
         bell: UnixStream,
     ) -> Result<Self> {
-        let open = |other| Film::open(other, wallpaper, graphics, target, display);
+        let mut wallpaper = wallpaper.clone();
+        if let Some((file, _)) = copy {
+            wallpaper.file = file.to_string_lossy().into();
+            wallpaper.look.loop_fade = 0.0;
+        }
+        let open = |other| Film::open(other, &wallpaper, graphics, target, display);
         let mut films = vec![open(None)?];
         let length = films[0].pipeline.query_duration::<gst::ClockTime>();
-        let length = length.unwrap_or_default();
-        let from = from.map_or_else(
-            || its_picture(length),
-            |from| (gst::SeekFlags::empty(), from),
-        );
-        let length = length.seconds_f32();
+        let whole = length.unwrap_or_default();
+        let length = whole.seconds_f32();
         if wallpaper.moving && wallpaper.look.loop_fade > 0.0 && length >= SHORTEST {
             match open(films.first()) {
                 Ok(film) => films.push(film),
@@ -685,21 +709,56 @@ impl Player {
                 .map(|(which, film)| (film.pipeline.clone(), which == 0))
                 .collect(),
         };
+        let pair = films.len() == 2;
+        let mut turn = whole;
+        if pair {
+            turn -= gst::ClockTime::from_seconds_f32(loop_fade(&wallpaper.look, length));
+        }
+        let first = copy.map_or(gst::ClockTime::ZERO, |copy| copy.1);
+        // Only a copy comes by itself. For everything else someone waits.
+        let ready = match (&from, copy) {
+            (Begin::Old(_), Some(_)) => {
+                gst::ClockTime::from_seconds_f32(READY * wallpaper.look.speed)
+            }
+            _ => gst::ClockTime::ZERO,
+        };
+        let place = match &from {
+            Begin::Old(old) => around(old.position() + ready, turn),
+            _ => gst::ClockTime::ZERO,
+        };
+        let start = match from {
+            Begin::Picture if copy.is_some() => START, // there its picture is
+            Begin::Picture => its_picture(whole),
+            _ => {
+                let place = place + turn - around(first, turn);
+                (gst::SeekFlags::empty(), around(place, turn))
+            }
+        };
         let mut player = Self {
             films,
+            first,
+            length: whole,
             turns: Arc::new(Mutex::new(turns)),
             still: !wallpaper.moving,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let pair = player.films.len() == 2;
         for (which, film) in player.films.iter_mut().enumerate() {
             film.length = pair.then_some(length);
             film.take_turns(which, player.turns.clone());
-            let (how, from) = if which == 0 { from } else { START };
-            film.go_to(how, from)
+            let (how, place) = if which == 0 { start } else { START };
+            film.go_to(how, place)
                 .map_err(|_| anyhow!("It can't be played in a loop"))?;
             let bell = bell.try_clone()?;
             film.keep_going(which, player.turns.clone(), player.failed.clone(), bell)?;
+        }
+        if let Begin::Old(old) = from
+            && !ready.is_zero()
+        {
+            let _ = player.films[0].pipeline.state(gst::ClockTime::SECOND); // until it has the picture
+            let left = around(place + turn - around(old.position(), turn), turn);
+            if left <= ready {
+                std::thread::sleep(Duration::from(left).div_f32(wallpaper.look.speed));
+            }
         }
         player.pause(false);
         Ok(player)
@@ -764,7 +823,10 @@ impl Player {
         let films = self.films.iter().zip(self.running());
         let running = films.filter(|(_, runs)| *runs);
         let positions = running.map(|(film, _)| film.position());
-        positions.min().unwrap_or_default()
+        around(
+            positions.min().unwrap_or_default() + self.first,
+            self.length,
+        )
     }
 
     fn running(&self) -> Vec<bool> {
@@ -784,7 +846,7 @@ impl Drop for Player {
 const START: (gst::SeekFlags, gst::ClockTime) = (gst::SeekFlags::empty(), gst::ClockTime::ZERO);
 
 /// Where in a video the picture is that COSMIC shows. The first ones are often black.
-fn its_picture(length: gst::ClockTime) -> (gst::SeekFlags, gst::ClockTime) {
+pub fn its_picture(length: gst::ClockTime) -> (gst::SeekFlags, gst::ClockTime) {
     (gst::SeekFlags::KEY_UNIT, length / 4)
 }
 
@@ -941,9 +1003,12 @@ impl Video {
     pub fn open(file: &Path, what: &str) -> Result<Self> {
         gst::init()?;
         let source = source(file)?;
-        let convert = gst::ElementFactory::make("videoconvert").build()?;
+        let convert = gst::ElementFactory::make("videoconvert")
+            .property("n-threads", 4_u32)
+            .build()?;
         let scale = gst::ElementFactory::make("videoscale")
             .property_from_str("method", "lanczos")
+            .property("n-threads", 4_u32)
             .build()?;
         let what = format!("video/x-raw, pixel-aspect-ratio=1/1, {what}");
         let sink = gst_app::AppSink::builder()
@@ -952,10 +1017,11 @@ impl Video {
             .max_buffers(4)
             .build();
         let pipeline = gst::Pipeline::new();
-        pipeline.add_many([&source, &convert, &scale, sink.upcast_ref()])?;
-        gst::Element::link_many([&convert, &scale, sink.upcast_ref()])?;
-        let entry = convert.static_pad("sink");
-        let entry = entry.context("videoconvert has no sink")?;
+        // In this order it only has to convert the small pictures, which takes a quarter of the processor time.
+        pipeline.add_many([&source, &scale, &convert, sink.upcast_ref()])?;
+        gst::Element::link_many([&scale, &convert, sink.upcast_ref()])?;
+        let entry = scale.static_pad("sink");
+        let entry = entry.context("videoscale has no sink")?;
         join(&source, entry.clone());
         let bus = pipeline.bus().context("The pipeline has no bus")?;
         let mut video = Self {
@@ -973,9 +1039,29 @@ impl Video {
     }
 
     pub fn next(&self) -> Result<Option<gst::Buffer>> {
+        Ok(self.sample()?.and_then(|sample| sample.buffer_owned()))
+    }
+
+    /// The next picture with its place in the video
+    pub fn next_at(&self) -> Result<Option<(gst::ClockTime, gst::Sample)>> {
+        let Some(sample) = self.sample()? else {
+            return Ok(None);
+        };
+        let segment = (sample.segment()).and_then(|all| all.downcast_ref::<gst::ClockTime>());
+        let time = sample.buffer().and_then(|buffer| buffer.pts());
+        let place = segment.and_then(|segment| segment.to_stream_time(time));
+        Ok(Some((place.context("A picture has no time")?, sample)))
+    }
+
+    /// The next picture is the one that is there.
+    pub fn go_to(&self, how: gst::SeekFlags, place: gst::ClockTime) -> Result<()> {
+        Ok((self.pipeline).seek_simple(gst::SeekFlags::FLUSH | how, place)?)
+    }
+
+    fn sample(&self) -> Result<Option<gst::Sample>> {
         let sample = (self.sink).try_pull_sample(gst::ClockTime::from_seconds(20));
-        if let Some(sample) = sample {
-            return Ok(sample.buffer_owned());
+        if sample.is_some() {
+            return Ok(sample);
         }
         if let Some(message) = self.bus.pop_filtered(&[gst::MessageType::Error])
             && let gst::MessageView::Error(err) = message.view()
@@ -998,6 +1084,13 @@ impl Video {
     pub fn colors(&self) -> Option<gst_video::VideoColorimetry> {
         let caps = self.entry.current_caps()?;
         Some(gst_video::VideoInfo::from_caps(&caps).ok()?.colorimetry())
+    }
+
+    /// Whether its pixels are squares
+    pub fn square(&self) -> bool {
+        let caps = self.entry.current_caps();
+        let info = caps.and_then(|caps| gst_video::VideoInfo::from_caps(&caps).ok());
+        info.is_none_or(|info| info.par() == gst::Fraction::new(1, 1))
     }
 
     /// In pixels
@@ -1542,6 +1635,15 @@ mod tests {
         assert_eq!(loop_fade(&look(3.0, 1.0), 6.0), 1.5);
         let parts = [0.0, 0.5, 1.0, 5.0, 9.5, 10.0, 10.1].map(|place| part(place, 10.0, 1.0));
         assert_eq!(parts, [0.0, 0.5, 1.0, 1.0, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_time_goes_around_like_the_video() {
+        let seconds = |seconds| gst::ClockTime::from_seconds_f32(seconds);
+        assert_eq!(around(seconds(2.0), seconds(3.5)), seconds(2.0));
+        assert_eq!(around(seconds(4.0), seconds(3.5)), seconds(0.5));
+        assert_eq!(around(seconds(3.5), seconds(3.5)), seconds(0.0));
+        assert_eq!(around(seconds(2.0), seconds(0.0)), seconds(2.0)); // a picture
     }
 
     #[test]

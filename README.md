@@ -14,6 +14,8 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 - **Sharp.** A 4K or 1080p video on a 1440p screen is scaled with Lanczos, like in a good photo editor.
 - **No jump where a video starts again:** its end fades into its start. Videos that loop by themselves are recognized and
   stay as they are.
+  A moment after you set it, the fade is saved in a copy of the video in the size of your screen, so only one video has to
+  play. That needs a graphics card that can write H.265 (tried with NVIDIA), otherwise the fade is made while it plays.
 - **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
 - **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.

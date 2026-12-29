@@ -34,7 +34,7 @@ const MODEL: &str = "rife-v4.18";
 const SMALL: (usize, usize) = (960, 540);
 const BLOCK: usize = 20;
 /// How often it looks whether it should go on
-const STEP: Duration = Duration::from_millis(500);
+pub const STEP: Duration = Duration::from_millis(500);
 
 /// What a first look at a picture tells
 #[derive(Clone, Copy, Default)]
@@ -259,7 +259,7 @@ impl Piece {
 /// How large the copy is: as the video, but not larger than it takes to cover the screen. Encoders want even numbers, and
 /// GStreamer starts every row at a multiple of four.
 // shortcut: a wallpaper that is zoomed in later gets a bit softer, make it larger by its zoom if that bothers someone
-fn cover(video: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
+pub fn cover(video: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
     let whole = |two: (u32, u32)| (f64::from(two.0.max(1)), f64::from(two.1.max(1)));
     let (video, screen) = (whole(video), whole(screen));
     let scale = (screen.0 / video.0).max(screen.1 / video.1).min(1.0);
@@ -307,10 +307,77 @@ fn glances(video: &Video, go_on: &mut impl FnMut() -> bool) -> Result<Option<Vec
 }
 
 /// Saves pictures as a video.
-struct Writer {
+pub struct Output {
     pipeline: gst::Pipeline,
     bus: gst::Bus,
     source: gst_app::AppSrc,
+}
+
+impl Output {
+    /// `encoder` makes H.265 of pictures like `caps`.
+    pub fn new(to: &Path, encoder: &str, caps: &gst::Caps) -> Result<Self> {
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=source format=time block=true ! {encoder} ! h265parse \
+             ! video/x-h265, stream-format=hvc1, alignment=au ! mp4mux ! filesink name=sink",
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("There is no pipeline"))?;
+        let source = (pipeline.by_name("source"))
+            .and_then(|source| source.downcast::<gst_app::AppSrc>().ok())
+            .context("The pipeline has no source")?;
+        source.set_caps(Some(caps));
+        (pipeline.by_name("sink"))
+            .context("The pipeline has no sink")?
+            .set_property("location", to);
+        let output = Self {
+            bus: pipeline.bus().context("The pipeline has no bus")?,
+            pipeline,
+            source,
+        };
+        output.pipeline.set_state(gst::State::Playing)?;
+        Ok(output)
+    }
+
+    pub fn add(&self, picture: gst::Buffer) -> Result<()> {
+        if self.source.push_buffer(picture).is_err() {
+            self.wait(gst::ClockTime::from_seconds(5))?;
+            bail!("The video can't be written");
+        }
+        Ok(())
+    }
+
+    /// Whether everything is written, once there comes nothing more
+    pub fn wait(&self, time: gst::ClockTime) -> Result<bool> {
+        let end = self
+            .bus
+            .timed_pop_filtered(time, &[gst::MessageType::Eos, gst::MessageType::Error]);
+        match end.as_ref().map(|message| message.view()) {
+            Some(gst::MessageView::Error(err)) => bail!("{}", err.error()),
+            end => Ok(end.is_some()),
+        }
+    }
+
+    /// Writes the rest. Tells whether it got that far, `go_on` is asked meanwhile.
+    pub fn finish(&self, go_on: &mut dyn FnMut() -> Result<bool>) -> Result<bool> {
+        self.source.end_of_stream()?;
+        while !self.wait(gst::ClockTime::from_mseconds(100))? {
+            if !go_on()? {
+                return Ok(false);
+            }
+        }
+        self.pipeline.set_state(gst::State::Null)?;
+        Ok(true)
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+struct Writer {
+    output: Output,
     size: (u32, u32),
     colors: Colors,
     /// In a second
@@ -321,35 +388,18 @@ struct Writer {
 impl Writer {
     fn new(to: &Path, size: (u32, u32), colors: Colors, rate: f64) -> Result<Self> {
         // 10 bits, or skies and fog get stripes. This takes longer than the AI, but only once.
-        let pipeline = gst::parse::launch(
-            "appsrc name=source format=time block=true ! videoconvert dither=none \
-             ! video/x-raw, format=I420_10LE \
-             ! x265enc speed-preset=slower option-string=crf=15 ! h265parse \
-             ! video/x-h265, stream-format=hvc1, alignment=au ! mp4mux ! filesink name=sink",
-        )?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("There is no pipeline"))?;
-        let source = (pipeline.by_name("source"))
-            .and_then(|source| source.downcast::<gst_app::AppSrc>().ok())
-            .context("The pipeline has no source")?;
+        let encoder = "videoconvert dither=none ! video/x-raw, format=I420_10LE \
+                       ! x265enc speed-preset=slower option-string=crf=15";
         let framerate = gst::Fraction::approximate_f64(rate).context("Its rate is strange")?;
-        source.set_caps(Some(
-            &gst::Caps::builder("video/x-raw")
-                .field("format", "Y444_10LE")
-                .field("colorimetry", &colors.name)
-                .field("width", i32::try_from(size.0)?)
-                .field("height", i32::try_from(size.1)?)
-                .field("framerate", framerate)
-                .build(),
-        ));
-        (pipeline.by_name("sink"))
-            .context("The pipeline has no sink")?
-            .set_property("location", to);
-        pipeline.set_state(gst::State::Playing)?;
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "Y444_10LE")
+            .field("colorimetry", &colors.name)
+            .field("width", i32::try_from(size.0)?)
+            .field("height", i32::try_from(size.1)?)
+            .field("framerate", framerate)
+            .build();
         Ok(Self {
-            bus: pipeline.bus().context("The pipeline has no bus")?,
-            pipeline,
-            source,
+            output: Output::new(to, encoder, &caps)?,
             size,
             colors,
             rate,
@@ -366,22 +416,7 @@ impl Writer {
             buffer.set_pts(start);
             buffer.set_duration(end - start);
         }
-        if self.source.push_buffer(buffer).is_err() {
-            self.wait(gst::ClockTime::from_seconds(5))?;
-            bail!("The video can't be written");
-        }
-        Ok(())
-    }
-
-    /// Whether everything is written, once there comes nothing more
-    fn wait(&self, time: gst::ClockTime) -> Result<bool> {
-        let end = self
-            .bus
-            .timed_pop_filtered(time, &[gst::MessageType::Eos, gst::MessageType::Error]);
-        match end.as_ref().map(|message| message.view()) {
-            Some(gst::MessageView::Error(err)) => bail!("{}", err.error()),
-            end => Ok(end.is_some()),
-        }
+        self.output.add(buffer)
     }
 }
 
@@ -481,11 +516,6 @@ impl Job {
             && list.is_ok_and(|list| list.iter().any(|wallpaper| wallpaper.id == self.id))
     }
 
-    /// Something fullscreen needs the PC for itself.
-    fn rests(&self) -> bool {
-        self.screen.fullscreen() || crate::on_battery(Path::new(crate::POWER))
-    }
-
     /// To be asked again and again. Says how far it is, and waits as long as it should rest.
     fn go_on(&mut self, done: f64) -> Result<bool> {
         if self.last.elapsed() < STEP {
@@ -501,7 +531,7 @@ impl Job {
                 return Ok(false);
             }
             self.tell(None)?;
-            if !self.rests() {
+            if !crate::rests(&self.screen) {
                 return Ok(true);
             }
             wait = STEP;
@@ -567,13 +597,9 @@ impl Job {
         {
             return Ok(Err(Stopped));
         }
-        writer.source.end_of_stream()?;
-        while !writer.wait(gst::ClockTime::from_mseconds(100))? {
-            if !self.go_on(1.0)? {
-                return Ok(Err(Stopped));
-            }
+        if !writer.output.finish(&mut || self.go_on(1.0))? {
+            return Ok(Err(Stopped));
         }
-        writer.pipeline.set_state(gst::State::Null)?;
 
         // Only now, because someone may have changed the list meanwhile
         let mut list = self.config.get::<Vec<Wallpaper>>("list")?;
@@ -736,7 +762,7 @@ impl Job {
                 self.worked += self.last.elapsed();
             }
             self.last = Instant::now();
-            let pause = self.rests();
+            let pause = crate::rests(&self.screen);
             if pause != paused {
                 paused = pause;
                 kill_process(process, if pause { Signal::STOP } else { Signal::CONT })?;

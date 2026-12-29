@@ -3,6 +3,7 @@
 //! The wallpaper service: shows a wallpaper behind the windows, and goes on to the next one when its time is over.
 
 mod fps;
+mod loops;
 mod player;
 mod screen;
 mod smooth;
@@ -13,6 +14,10 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,11 +30,13 @@ use kosmicengine::{
     background::{self, Background},
     cosmic, cosmic_shows, folder, login,
 };
-use player::Player;
+use player::{Begin, Player};
 use screen::Screen;
 
 /// The last change of a look is so long ago when COSMIC gets a picture with it. Someone may still move a slider.
 const STILL_AFTER: Duration = Duration::from_secs(1);
+/// The same for the copy with the loop fade, which takes longer to make
+const COPY_AFTER: Duration = Duration::from_secs(3);
 /// A window is fullscreen for so long when it gets the graphics card's memory that the wallpaper has.
 const LET_GO_AFTER: Duration = Duration::from_secs(10);
 const POWER: &str = "/sys/class/power_supply";
@@ -60,11 +67,12 @@ fn main() -> Result<()> {
             println!("{}", player::seamless(Path::new(file))?);
             Ok(())
         }
+        ["--loop", id, width, height] => loops::make(id, (width.parse()?, height.parse()?)),
         ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
         ["--smooth", id] => fps::make(id),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --film GIF OUT.webm | --smooth ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --smooth ID | --play FILE...]"
         ),
     }
 }
@@ -154,6 +162,10 @@ struct Stage {
     /// It rang during a fade.
     rang: bool,
     graphics: Graphics,
+    /// What plays instead of the video, with its loop fade in it, and where in the video it starts
+    copy: Option<(PathBuf, gst::ClockTime)>,
+    /// The names of copies that could not be made or played
+    failed: Arc<Mutex<HashSet<String>>>,
     /// The graphics card's decoders, while the processor has to do it
     ranks: Vec<(gst::ElementFactory, gst::Rank)>,
 }
@@ -172,31 +184,77 @@ impl Stage {
             ringer,
             rang: false,
             graphics: Graphics::default(),
+            copy: None,
+            failed: Arc::default(),
             ranks: Vec::new(),
         })
     }
 
-    /// `from` is where the video starts, and `None` where its picture is, so that it is the picture that starts to move.
+    /// `from` gets the old players.
     fn start(
         &mut self,
         wallpaper: &Wallpaper,
-        from: Option<gst::ClockTime>,
+        from: impl Fn(&[Player]) -> Begin,
     ) -> Result<Vec<Player>> {
         player::decode_with(self.graphics.processor, &mut self.ranks);
         self.screen.show(true)?;
+        self.copy = self.copy_of(wallpaper);
+        let players = self.open(wallpaper, &from);
+        if players.is_err() && self.give_up(wallpaper) {
+            return self.open(wallpaper, &from);
+        }
+        players
+    }
+
+    fn open(
+        &self,
+        wallpaper: &Wallpaper,
+        from: &dyn Fn(&[Player]) -> Begin,
+    ) -> Result<Vec<Player>> {
         (self.screen.surfaces()?.iter())
             .map(|target| {
                 let ringer = self.ringer.try_clone()?;
                 Player::start(
                     wallpaper,
+                    self.copy.as_ref(),
                     &self.graphics,
-                    from,
+                    from(&self.players),
                     target,
                     &self.display,
                     ringer,
                 )
             })
             .collect()
+    }
+
+    /// What covers every screen, in pixels
+    fn size(&self) -> Option<(u32, u32)> {
+        let screens = self.screen.surfaces().ok()?;
+        let size =
+            |one: fn(&(u32, u32)) -> u32| screens.iter().map(|screen| one(&screen.size)).max();
+        Some((size(|size| size.0)?, size(|size| size.1)?))
+    }
+
+    /// The copy is H.265, which takes the processor longer than two videos.
+    fn copy_of(&self, wallpaper: &Wallpaper) -> Option<(PathBuf, gst::ClockTime)> {
+        let size = self.size().filter(|_| !self.graphics.processor)?;
+        loops::find(wallpaper, size)
+    }
+
+    /// Goes on without the copy that plays now. Tells whether there was one, then the video itself may still play.
+    fn give_up(&mut self, wallpaper: &Wallpaper) -> bool {
+        let Some((copy, _)) = self.copy.take() else {
+            return false;
+        };
+        let _ = std::fs::remove_file(copy);
+        let name = self.size().and_then(|size| loops::name(wallpaper, size));
+        self.failed.lock().unwrap().extend(name);
+        true
+    }
+
+    /// Whether its copy came, or belongs to another fade now
+    fn outdated(&self, wallpaper: &Wallpaper) -> bool {
+        !self.players.is_empty() && self.copy != self.copy_of(wallpaper)
     }
 
     /// Fades to these, over the ones that play now. Nothing new: the old ones fade away.
@@ -242,7 +300,7 @@ impl Stage {
         if changed {
             self.players.clear();
             self.screen.renew()?;
-            self.players = self.start(wallpaper, None)?;
+            self.players = self.start(wallpaper, |_| Begin::Picture)?;
             self.players.iter().for_each(Player::settle);
         }
         Ok(changed)
@@ -258,7 +316,7 @@ fn play(files: &[&str]) -> Result<()> {
     };
     for file in files {
         wallpaper.file = file.to_string();
-        let new = stage.start(&wallpaper, Some(gst::ClockTime::ZERO))?;
+        let new = stage.start(&wallpaper, |_| Begin::Start)?;
         stage.fade_to(new, Duration::from_secs(1))?;
         let shown = Instant::now();
         while let Some(rest) = Duration::from_secs(3).checked_sub(shown.elapsed()) {
@@ -292,6 +350,11 @@ fn on_battery(supplies: &Path) -> bool {
     })
 }
 
+/// Something fullscreen needs the PC for itself, and a battery should last.
+fn rests(screen: &Screen) -> bool {
+    screen.fullscreen() || on_battery(Path::new(POWER))
+}
+
 fn serve() -> Result<()> {
     if !screen::find_desktop() {
         // No error: `kosmicengine.path` starts it again when there is one.
@@ -319,6 +382,7 @@ fn serve() -> Result<()> {
     let mut shown: Option<Wallpaper> = None;
     let mut paused = None; // not known for new players
     let mut below = Below::default();
+    let mut copies = Copies::default();
     let mut fullscreen_since = None;
     loop {
         if !settings.on || settings.shown().is_none() {
@@ -328,7 +392,9 @@ fn serve() -> Result<()> {
             }
         } else if let Some(wanted) = settings.shown().cloned()
             && !broken.contains(&wanted.id)
-            && (shown.as_ref() != Some(&wanted) || stage.graphics != settings.graphics)
+            && (shown.as_ref() != Some(&wanted)
+                || stage.graphics != settings.graphics
+                || stage.outdated(&wanted))
         {
             match show(
                 &mut stage,
@@ -391,7 +457,7 @@ fn serve() -> Result<()> {
                 .is_ok_and(|screens| !screens.is_empty())
         {
             // Like after logging in: COSMIC's picture starts to move.
-            let new = stage.start(now, None)?;
+            let new = stage.start(now, |_| Begin::Picture)?;
             stage.fade_to(new, QUICK_FADE)?;
             paused = None;
             continue;
@@ -409,10 +475,16 @@ fn serve() -> Result<()> {
         let left = clock.left(awake);
         let mut time = (on && !left.is_zero()).then_some(left);
         if let Some(now) = &shown {
-            match below.follow(now, awake, &stage) {
-                Ok(Some(soon)) => time = Some(time.map_or(soon, |time| time.min(soon))),
-                Ok(None) => {}
-                Err(err) => eprintln!("COSMIC's picture stays as it was: {err:#}"),
+            let below = below.follow(now, awake, &stage);
+            let copies = copies.follow(now, awake, &stage);
+            for (soon, problem) in [
+                (below, "COSMIC's picture stays as it was"),
+                (copies, "The loop fade gets no copy"),
+            ] {
+                match soon {
+                    Ok(soon) => time = time.into_iter().chain(soon).min(),
+                    Err(err) => eprintln!("{problem}: {err:#}"),
+                }
             }
         }
         if let Some(left) = let_go {
@@ -436,8 +508,10 @@ fn serve() -> Result<()> {
         }
         if let Some(now) = &shown {
             if stage.failed() {
-                broken.insert(now.id.clone());
-                go_on(&config, &settings, &now.id, &broken)?;
+                if !stage.give_up(now) {
+                    broken.insert(now.id.clone());
+                    go_on(&config, &settings, &now.id, &broken)?;
+                }
                 stage.players.clear();
                 shown = None;
             } else if now.needs_player() && stage.follow_screens(now)? {
@@ -513,6 +587,70 @@ impl Below {
     }
 }
 
+/// Has the loop fade of the wallpaper saved in a copy. Until that is there, two players show it.
+#[derive(Default)]
+struct Copies {
+    wanted: Option<String>,
+    /// When it was wanted first
+    since: Duration,
+    /// There is only one at a time.
+    busy: Arc<AtomicBool>,
+}
+
+impl Copies {
+    /// Tells when to come back.
+    fn follow(
+        &mut self,
+        now: &Wallpaper,
+        awake: Duration,
+        stage: &Stage,
+    ) -> Result<Option<Duration>> {
+        let Some(size) = stage.size().filter(|_| !stage.players.is_empty()) else {
+            return Ok(None);
+        };
+        let wanted = loops::name(now, size);
+        if self.wanted != wanted {
+            self.since = awake;
+            self.wanted.clone_from(&wanted);
+        }
+        let failed = |name| stage.failed.lock().unwrap().contains(name);
+        if stage.copy.is_some()
+            || stage.graphics.processor
+            || self.busy.load(Ordering::Relaxed)
+            || wanted.as_ref().is_some_and(failed)
+        {
+            return Ok(None);
+        }
+        let left = (self.since + COPY_AFTER).saturating_sub(awake);
+        if !left.is_zero() {
+            return Ok(Some(left));
+        }
+        if rests(&stage.screen) {
+            return Ok(Some(LOOK_AT_BATTERY));
+        }
+        let Some(name) = wanted else {
+            let folder = Path::new(&now.file).parent();
+            return folder.map_or(Ok(None), |folder| {
+                loops::forget(folder, None).map(|()| None)
+            });
+        };
+        let mut make = Command::new("/proc/self/exe");
+        make.args(["--loop", &now.id, &size.0.to_string(), &size.1.to_string()]);
+        let mut make = make.spawn()?;
+        self.busy.store(true, Ordering::Relaxed);
+        let (failed, busy) = (stage.failed.clone(), self.busy.clone());
+        let mut ringer = stage.ringer.try_clone()?;
+        std::thread::spawn(move || {
+            if !make.wait().is_ok_and(|end| end.success()) {
+                failed.lock().unwrap().insert(name);
+            }
+            busy.store(false, Ordering::Relaxed);
+            let _ = ringer.write(&[1]);
+        });
+        Ok(None)
+    }
+}
+
 /// Removes the pictures with the looks from before.
 fn forget_others(picture: &Path) -> Result<()> {
     let Some(folder) = picture.parent() else {
@@ -543,6 +681,7 @@ fn show(
     if let Some(now) = same
         && now.needs_player() == wallpaper.needs_player()
         && Player::fits((&now.look, &old), (&wallpaper.look, &graphics))
+        && !stage.outdated(wallpaper)
     {
         for player in &stage.players {
             player.change(&wallpaper.look, &graphics);
@@ -556,15 +695,11 @@ fn show(
     let there = now.is_none() && background.is_there(&cosmic());
     // First the video: if it does not play, the desktop stays as it is.
     let new = if wallpaper.needs_player() {
-        let from = same.and_then(|_| stage.players.first().map(Player::position));
-        stage.start(
-            wallpaper,
-            if there {
-                None
-            } else {
-                Some(from.unwrap_or_default())
-            },
-        )?
+        stage.start(wallpaper, |players| match same.and(players.first()) {
+            _ if there => Begin::Picture,
+            Some(old) => Begin::Old(old),
+            None => Begin::Start,
+        })?
     } else {
         Vec::new()
     };

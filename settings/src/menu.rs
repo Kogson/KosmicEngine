@@ -435,7 +435,7 @@ fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
                 },
                 set(look, |l, v| l.loop_fade = v),
             ),
-            "Fades the end into the start. Off is best for videos that loop by themselves",
+            "Fades the end into the start. After a moment that is saved in a copy, which is lighter to play. Off is best for videos that loop by themselves",
         ));
     }
     picture.push(toggle("Mirror", look.mirror, |l, on| l.mirror = on));
