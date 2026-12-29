@@ -6,7 +6,8 @@ pub mod background;
 pub mod login;
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::HashSet,
+    hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
@@ -28,6 +29,10 @@ pub struct Settings {
     pub list: Vec<Wallpaper>,
     /// The `id` of the one that is shown. The app and the service both change it.
     pub current: String,
+    /// A random one comes next, but one that was already there only after all others.
+    pub shuffle: bool,
+    /// The ids of those that were already there, while they are shuffled
+    pub round: Vec<String>,
     pub graphics: Graphics,
     /// The service's other job, see `--smooth`
     pub making: Option<Making>,
@@ -65,6 +70,8 @@ impl Default for Settings {
             minutes: 30,
             list: Vec::new(),
             current: String::new(),
+            shuffle: false,
+            round: Vec::new(),
             graphics: Graphics::default(),
             making: None,
         }
@@ -325,12 +332,41 @@ impl Settings {
         current.or_else(|| self.after(&self.current))
     }
 
-    /// The one that comes after `id`, if there is another one that is not disabled.
+    /// The one that comes after `id` in the list, if there is another one that is not disabled.
     pub fn after(&self, id: &str) -> Option<&Wallpaper> {
+        self.others(id).next()
+    }
+
+    /// All that are not disabled, from the one after `id` around the list
+    fn others<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Wallpaper> {
         let now = self.list.iter().position(|wallpaper| wallpaper.id == id);
         let (before, rest) = self.list.split_at(now.map_or(0, |now| now + 1));
-        let mut others = rest.iter().chain(before);
-        others.find(|wallpaper| !wallpaper.disabled && wallpaper.id != id)
+        let others = rest.iter().chain(before);
+        others.filter(move |wallpaper| !wallpaper.disabled && wallpaper.id != id)
+    }
+
+    /// The id of the one whose turn it is after `id`, and the `round` with it. `None` if no other one works.
+    pub fn next(&self, id: &str, broken: &HashSet<String>) -> Option<(String, Vec<String>)> {
+        let others = self.others(id).map(|wallpaper| &wallpaper.id);
+        let mut others = others.filter(|other| !broken.contains(*other));
+        if !self.shuffle {
+            return Some((others.next()?.clone(), Vec::new()));
+        }
+        let others: Vec<_> = others.collect();
+        let mut round = self.round.clone();
+        if !round.iter().any(|other| other == id) {
+            round.push(id.into()); // it was clicked
+        }
+        let mut fresh = others.clone();
+        fresh.retain(|other| !round.contains(other));
+        if fresh.is_empty() {
+            round.clear();
+            fresh = others;
+        }
+        let random = RandomState::new().hash_one(()) as usize; // the standard library has nothing else that is random
+        let next = *fresh.get(random % fresh.len().max(1))?;
+        round.push(next.clone());
+        Some((next.clone(), round))
     }
 }
 
@@ -532,5 +568,62 @@ mod tests {
         settings.list[2].disabled = true;
         assert_eq!(settings.shown(), None);
         assert_eq!(settings.after("red"), None);
+    }
+
+    #[test]
+    fn skips_broken_ones_and_gives_up_when_all_are() {
+        let settings = settings(&["red", "white", "blue"]);
+        let next = |id: &str, broken: &[&str]| {
+            let broken = broken.iter().map(|id| id.to_string()).collect();
+            settings.next(id, &broken).map(|(next, _)| next)
+        };
+        assert_eq!(next("red", &[]).as_deref(), Some("white"));
+        assert_eq!(next("blue", &[]).as_deref(), Some("red"));
+        assert_eq!(next("red", &["white"]).as_deref(), Some("blue"));
+        assert_eq!(next("red", &["white", "blue"]), None);
+        assert_eq!(next("red", &["red", "white", "blue"]), None);
+    }
+
+    #[test]
+    fn shuffled_ones_all_come_before_one_comes_again() {
+        let mut settings = settings(&["a", "b", "c", "d", "off", "broken"]);
+        settings.shuffle = true;
+        settings.list[4].disabled = true;
+        let broken = HashSet::from(["broken".into()]);
+        let mut seen = vec![String::from("a")];
+        while seen.len() < 40 {
+            let (next, round) = settings.next(seen.last().unwrap(), &broken).unwrap();
+            settings.round = round;
+            seen.push(next);
+        }
+        for round in seen.chunks(4) {
+            let mut round = round.to_vec();
+            round.sort();
+            assert_eq!(round, ["a", "b", "c", "d"], "{seen:?}");
+        }
+        assert!(seen.windows(2).all(|two| two[0] != two[1]), "{seen:?}");
+        let first = &seen[..4];
+        assert!(seen.chunks(4).any(|round| round != first), "{seen:?}");
+    }
+
+    #[test]
+    fn a_shuffled_one_that_was_clicked_had_its_turn() {
+        let mut settings = settings(&["a", "b", "c", "d"]);
+        settings.shuffle = true;
+        settings.round = ["a", "c"].map(String::from).into();
+        let next = settings.next("b", &HashSet::new());
+        assert_eq!(next.map(|(next, _)| next).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn shuffling_needs_two() {
+        let next = |ids: &[&str]| {
+            let mut settings = settings(ids);
+            settings.shuffle = true;
+            settings.round = ids.iter().map(|id| id.to_string()).collect();
+            settings.next("a", &HashSet::new()).map(|(next, _)| next)
+        };
+        assert_eq!(next(&["a", "b"]).as_deref(), Some("b"));
+        assert_eq!(next(&["a"]), None);
     }
 }

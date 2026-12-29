@@ -37,14 +37,17 @@ impl Page {
         let space = cosmic::theme::spacing();
         widget::responsive(move |size| {
             let wide = size.width >= WIDE;
-            let shown = self.settings.shown();
-            let page = widget::column::with_capacity(6)
+            let chosen = self.chosen();
+            let version =
+                widget::text::caption(concat!("KosmicEngine ", env!("CARGO_PKG_VERSION")));
+            let page = widget::column::with_capacity(7)
                 .push_maybe((self.problem.as_ref()).map(|text| widget::warning(text.as_str())))
                 .push(card(rows(vec![self.change(wide), self.login_screen()])))
-                .push(card(self.wallpapers(shown)))
-                .push_maybe(shown.and_then(|shown| self.smoother(shown)).map(card))
-                .push_maybe(shown.map(|shown| card(look(shown, wide))))
+                .push(card(self.wallpapers(chosen)))
+                .push_maybe(chosen.and_then(|chosen| self.smoother(chosen)).map(card))
+                .push_maybe(chosen.map(|chosen| card(look(chosen, wide))))
                 .push(card(graphics(self.settings.graphics, wide)))
+                .push(widget::container(version).center_x(Length::Fill))
                 .spacing(space.space_xxs);
             // inside, so the scrollbar is next to the options and not on top of them
             widget::scrollable(widget::container(page).padding([0, space.space_m]))
@@ -76,29 +79,48 @@ impl Page {
     }
 
     fn change(&self, wide: bool) -> Element<'_, Message> {
-        let Settings { on, minutes, .. } = &self.settings;
+        let Settings {
+            on,
+            minutes,
+            shuffle,
+            ..
+        } = &self.settings;
         let shown = self.settings.shown();
         let others = shown.is_some_and(|shown| self.settings.after(&shown.id).is_some());
         let next = widget::button::text("Next now")
             .on_press_maybe((*on && others).then_some(Message::Next));
-        beside(
-            vec![
-                hint(
-                    option("Wallpapers", widget::toggler(*on).on_toggle(Message::On)),
-                    "Switched off, your own wallpaper comes back",
-                ),
-                option(
-                    "Change every",
-                    widget::dropdown(
-                        &MINUTE_NAMES[..],
-                        MINUTES.iter().position(|minute| minute == minutes),
-                        Message::Every,
+        rows(vec![
+            beside(
+                vec![
+                    hint(
+                        option("Wallpapers", widget::toggler(*on).on_toggle(Message::On)),
+                        "Switched off, your own wallpaper comes back",
                     ),
-                ),
-                in_line(next).into(),
-            ],
-            wide,
-        )
+                    option(
+                        "Change every",
+                        widget::dropdown(
+                            &MINUTE_NAMES[..],
+                            MINUTES.iter().position(|minute| minute == minutes),
+                            Message::Every,
+                        ),
+                    ),
+                ],
+                wide,
+            ),
+            beside(
+                vec![
+                    hint(
+                        option(
+                            "Shuffle",
+                            widget::toggler(*shuffle).on_toggle(Message::Shuffle),
+                        ),
+                        "In random order. All of them come before one comes again",
+                    ),
+                    in_line(next).align_right(Length::Fill).into(),
+                ],
+                wide,
+            ),
+        ])
     }
 
     /// In the place of the trash can. "Keep" is where that was, so a double click deletes nothing.
@@ -117,24 +139,24 @@ impl Page {
         Some(line(text, answers))
     }
 
-    /// More pictures a second for the one that is shown, drawn by an AI. Without the AI, only a copy that is there already.
-    fn smoother(&self, shown: &Wallpaper) -> Option<Element<'_, Message>> {
+    /// More pictures a second for the chosen one, drawn by an AI. Without the AI, only a copy that is there already.
+    fn smoother(&self, chosen: &Wallpaper) -> Option<Element<'_, Message>> {
         if let (Some(Message::RemoveSmooth(_)), Some(question)) = (&self.asking, self.question()) {
             return Some(question);
         }
-        let copy = shown.is_smooth() || shown.smooth().exists();
-        if !shown.moving || !copy && !artist().exists() {
+        let copy = chosen.is_smooth() || chosen.smooth().exists();
+        if !chosen.moving || !copy && !artist().exists() {
             return None;
         }
         if copy {
-            let frames = shown.frames.map(kosmicengine::frames);
+            let frames = chosen.frames.map(kosmicengine::frames);
             let label = widget::column::with_capacity(2)
                 .push(widget::text::body("Smoother copy"))
                 .push_maybe(frames.map(widget::text::caption))
                 .width(Length::Fill);
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press(ask(Message::RemoveSmooth(shown.id.clone())));
-            let on = widget::toggler(shown.is_smooth()).on_toggle(Message::Smooth);
+                .on_press(ask(Message::RemoveSmooth(chosen.id.clone())));
+            let on = widget::toggler(chosen.is_smooth()).on_toggle(Message::Smooth);
             return Some(
                 widget::row::with_capacity(3)
                     .push(label)
@@ -149,10 +171,10 @@ impl Page {
             );
         }
         let making = self.settings.making.as_ref();
-        let ours = making.filter(|making| making.id == shown.id);
+        let ours = making.filter(|making| making.id == chosen.id);
         if let Some(problem) = ours.and_then(|making| making.problem.as_ref()) {
-            let again =
-                widget::button::text("Try again").on_press(Message::MakeSmoother(shown.id.clone()));
+            let again = widget::button::text("Try again")
+                .on_press(Message::MakeSmoother(chosen.id.clone()));
             return Some(line(format!("It did not get smoother: {problem}"), again));
         }
         // Until it says something itself, it is still starting.
@@ -175,29 +197,30 @@ impl Page {
             ));
         }
         let make = widget::button::text("Make smoother")
-            .on_press_maybe((!goes_on).then(|| Message::MakeSmoother(shown.id.clone())));
+            .on_press_maybe((!goes_on).then(|| Message::MakeSmoother(chosen.id.clone())));
         Some(hint(
             line("More frames a second".into(), make),
             "An AI draws the ones in between, as many as your screen can show. That takes minutes to hours, but only once",
         ))
     }
 
-    /// All of them as pictures. The options below belong to the one that is shown.
-    fn wallpapers(&self, shown: Option<&Wallpaper>) -> Element<'_, Message> {
+    /// All of them as pictures. The options below belong to the chosen one.
+    fn wallpapers(&self, chosen: Option<&Wallpaper>) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
         let list = &self.settings.list;
-        let name = match (self.adding.len(), shown) {
+        let name = match (self.adding.len(), chosen) {
             (0, None) if list.is_empty() => "Add videos, gifs and pictures".into(),
             (0, None) => "No wallpaper is enabled".into(),
-            (0, Some(shown)) => shown.name.clone(),
+            (0, Some(chosen)) if chosen.disabled => format!("{} (switched off)", chosen.name),
+            (0, Some(chosen)) => chosen.name.clone(),
             (1, _) => "Adding a wallpaper…".into(),
             (count, _) => format!("Adding {count} wallpapers…"),
         };
         let add = widget::button::icon(widget::icon::from_name("list-add-symbolic"))
             .on_press_maybe(self.adding.is_empty().then_some(Message::Add));
-        let remove = shown.map(|shown| {
+        let remove = chosen.map(|chosen| {
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press(ask(Message::Remove(shown.id.clone())));
+                .on_press(ask(Message::Remove(chosen.id.clone())));
             hint(remove, "Remove this wallpaper")
         });
         let head: Element<_> = widget::row::with_capacity(3)
@@ -218,23 +241,24 @@ impl Page {
         let pictures = list.iter().map(|wallpaper| {
             let small = kosmicengine::folder().join(&wallpaper.id).join("small.jpg");
             let (width, height) = (Length::Fixed(112.0), Length::Fixed(63.0));
-            let picture: Element<_> = if wallpaper.disabled {
-                widget::image(small)
-                    .border_radius([9.0; 4])
-                    .opacity(0.3)
-                    .width(width)
-                    .height(height)
-                    .into()
-            } else {
-                widget::button::image(small)
-                    .name(wallpaper.name.as_str())
-                    .width(width)
-                    .height(height)
-                    .selected(shown.is_some_and(|shown| shown.id == wallpaper.id))
-                    .on_press(Message::Show(wallpaper.id.clone()))
-                    .into()
-            };
             let id = wallpaper.id.clone();
+            let (opacity, press) = if wallpaper.disabled {
+                (0.3, Message::Edit(id.clone()))
+            } else {
+                (1.0, Message::Show(id.clone()))
+            };
+            let picture = widget::image(small)
+                .border_radius([9.0; 4])
+                .opacity(opacity)
+                .width(width)
+                .height(height);
+            // `button::image` can't make its picture paler.
+            let picture = widget::button::custom_image_button(picture, None)
+                .name(wallpaper.name.as_str())
+                .padding(0)
+                .class(cosmic::theme::Button::Image)
+                .selected(chosen.is_some_and(|chosen| chosen.id == wallpaper.id))
+                .on_press(press);
             let enabled = widget::toggler(!wallpaper.disabled)
                 .on_toggle(move |on| Message::Enable(id.clone(), on));
             let both = widget::column::with_capacity(2)

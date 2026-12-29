@@ -6,7 +6,7 @@
 mod menu;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -260,6 +260,7 @@ pub enum Message {
     Login(bool),
     LoginDone(Result<(), String>),
     Every(usize),
+    Shuffle(bool),
     Next,
     Add,
     Picked(Vec<PathBuf>),
@@ -268,13 +269,15 @@ pub enum Message {
     Ask(Option<Box<Message>>),
     Remove(String),
     Show(String),
+    /// The options are for this disabled one now. The screen stays as it is.
+    Edit(String),
     /// Whether this one is ever shown
     Enable(String, bool),
     /// All of them, by their ids
     Order(Vec<String>),
-    /// The wallpaper that is shown looks like this now.
+    /// The chosen wallpaper looks like this now, see `Page::chosen`.
     Look(Look),
-    /// All of them get the look of the one that is shown.
+    /// All of them get the look of the chosen one.
     LookForAll,
     Graphics(Graphics),
     Save,
@@ -310,6 +313,8 @@ pub struct Page {
     problem: Option<String>,
     /// See `Message::Ask`. The wallpapers go on taking turns meanwhile.
     asking: Option<Message>,
+    /// See `Message::Edit`. It only counts while that one is disabled.
+    editing: Option<String>,
 }
 
 impl Default for Page {
@@ -339,6 +344,7 @@ impl Page {
             login: Some(login::is_set_up()),
             problem,
             asking: None,
+            editing: None,
         }
     }
 
@@ -380,6 +386,14 @@ impl Page {
             .list
             .iter()
             .find(|wallpaper| wallpaper.id == id)
+    }
+
+    /// The one that the options are for: a disabled one that was clicked, or else the one that is shown
+    fn chosen(&self) -> Option<&Wallpaper> {
+        let editing = self.editing.as_ref().and_then(|id| self.wallpaper(id));
+        editing
+            .filter(|wallpaper| wallpaper.disabled)
+            .or_else(|| self.settings.shown())
     }
 
     /// Its copy with more pictures a second, or the original
@@ -456,8 +470,13 @@ impl Page {
         if let Some(shown) = self.settings.shown().map(|shown| shown.id.clone())
             && shown != self.settings.current
         {
-            let _ = self.act_on(Message::Show(shown));
+            self.show(shown);
         }
+    }
+
+    fn show(&mut self, id: String) {
+        self.settings.current.clone_from(&id);
+        self.save("current", id);
     }
 
     fn change_looks(&mut self, new: impl Fn(&Wallpaper) -> Option<Look>) -> Task<Message> {
@@ -515,18 +534,29 @@ impl Page {
                 self.settings.minutes = MINUTES[index];
                 self.save("minutes", MINUTES[index]);
             }
+            Message::Shuffle(on) => {
+                self.settings.shuffle = on;
+                self.save("shuffle", on);
+            }
             Message::Next => {
                 let settings = &self.settings;
-                let next = settings.shown().and_then(|shown| settings.after(&shown.id));
-                if let Some(next) = next.map(|next| next.id.clone()) {
+                let shown = settings.shown();
+                let next = shown.and_then(|shown| settings.next(&shown.id, &HashSet::new()));
+                if let Some((next, round)) = next {
+                    if self.settings.shuffle {
+                        self.settings.round.clone_from(&round);
+                        self.save("round", round);
+                    }
                     return self.act_on(Message::Show(next));
                 }
             }
             Message::Show(id) => {
-                self.settings.current.clone_from(&id);
-                self.save("current", id);
+                self.editing = None;
+                self.show(id);
             }
+            Message::Edit(id) => self.editing = Some(id),
             Message::Enable(id, on) => {
+                self.editing.take_if(|editing| on && *editing == id);
                 self.keep_shown(); // enabling the first one must not show it instead
                 self.change_wallpaper(id, move |wallpaper| wallpaper.disabled = !on);
                 self.keep_shown();
@@ -540,12 +570,12 @@ impl Page {
                 });
             }
             Message::Look(look) => {
-                if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
+                if let Some(id) = self.chosen().map(|chosen| chosen.id.clone()) {
                     return self.change_looks(|wallpaper| (wallpaper.id == id).then_some(look));
                 }
             }
             Message::LookForAll => {
-                if let Some(look) = self.settings.shown().map(|shown| shown.look) {
+                if let Some(look) = self.chosen().map(|chosen| chosen.look) {
                     return self.change_looks(|wallpaper| Some(look.for_video(&wallpaper.look)));
                 }
             }
@@ -584,7 +614,7 @@ impl Page {
                 self.save("making", None::<Making>);
             }
             Message::Smooth(smooth) => {
-                if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
+                if let Some(id) = self.chosen().map(|chosen| chosen.id.clone()) {
                     self.play_smooth(&id, smooth);
                 }
             }
@@ -798,6 +828,70 @@ mod tests {
         assert_eq!(saved().shown(), None);
         page.act(Message::Enable("sky".into(), true));
         assert_eq!(saved().shown().unwrap().id, "sky");
+    }
+
+    #[test]
+    fn a_disabled_one_can_be_changed_without_showing_it() {
+        let test = Test::new("edit", "");
+        let mut page = window(&test.0);
+        for id in ["sea", "sky", "sun"] {
+            page.act(wallpaper(id));
+        }
+        let saved = || window(&test.0).settings;
+        let chosen = |page: &Page| page.chosen().map(|chosen| chosen.id.clone());
+        let gray = Look {
+            saturation: 0.0,
+            ..Look::default()
+        };
+        page.act(Message::Enable("sky".into(), false));
+        assert_eq!(chosen(&page).as_deref(), Some("sea"));
+        page.act(Message::Edit("sky".into()));
+        assert_eq!(chosen(&page).as_deref(), Some("sky"));
+        page.act(Message::Look(gray));
+        page.act(Message::Save);
+        page.act(Message::Smooth(true));
+        let now = saved();
+        assert_eq!(now.shown().unwrap().id, "sea");
+        assert_eq!((now.list[1].look, now.list[1].is_smooth()), (gray, true));
+        assert_eq!(now.list[0].look, Look::default());
+        assert!(!now.list[0].is_smooth());
+        // What happens to the others changes nothing.
+        page.act(Message::Enable("sea".into(), false));
+        assert_eq!(saved().shown().unwrap().id, "sun");
+        assert_eq!(chosen(&page).as_deref(), Some("sky"));
+        page.act(Message::Show("sun".into()));
+        assert_eq!(chosen(&page).as_deref(), Some("sun"));
+        // Enabled, it is one of many again, also when it is disabled later.
+        page.act(Message::Edit("sky".into()));
+        page.act(Message::Enable("sky".into(), true));
+        page.act(Message::Enable("sky".into(), false));
+        assert_eq!(chosen(&page).as_deref(), Some("sun"));
+        page.act(Message::Edit("sky".into()));
+        page.act(Message::Remove("sky".into()));
+        assert_eq!(chosen(&page).as_deref(), Some("sun"));
+        // Without any that is shown there is still this one.
+        page.act(Message::Enable("sun".into(), false));
+        assert_eq!(chosen(&page), None);
+        page.act(Message::Edit("sun".into()));
+        assert_eq!(chosen(&page).as_deref(), Some("sun"));
+    }
+
+    #[test]
+    fn all_windows_shuffle_in_the_same_round() {
+        let test = Test::new("shuffle", "");
+        let mut page = window(&test.0);
+        for id in ["sea", "sky", "sun"] {
+            page.act(wallpaper(id));
+        }
+        page.act(Message::Shuffle(true));
+        let mut seen = vec![String::from("sea")];
+        for _ in 0..2 {
+            let mut page = window(&test.0);
+            page.act(Message::Next);
+            seen.push(window(&test.0).settings.current);
+        }
+        seen.sort();
+        assert_eq!(seen, ["sea", "sky", "sun"]);
     }
 
     #[test]

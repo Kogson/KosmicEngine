@@ -103,20 +103,16 @@ fn minute() -> Duration {
     Duration::from_secs(seconds.and_then(|text| text.parse().ok()).unwrap_or(60))
 }
 
-/// The next wallpaper that is not known to be broken
-fn next(settings: &Settings, id: &str, broken: &HashSet<String>) -> Option<Wallpaper> {
-    let mut at = id.to_string();
-    for _ in &settings.list {
-        let wallpaper = settings.after(&at)?;
-        if wallpaper.id == id {
-            return None;
-        }
-        if !broken.contains(&wallpaper.id) {
-            return Some(wallpaper.clone());
-        }
-        at.clone_from(&wallpaper.id);
+/// Makes the next wallpaper that is not known to be broken the current one. Tells whether there is one.
+fn go_on(config: &Config, settings: &Settings, id: &str, broken: &HashSet<String>) -> Result<bool> {
+    let Some((next, round)) = settings.next(id, broken) else {
+        return Ok(false);
+    };
+    if settings.shuffle {
+        config.set("round", round)?;
     }
-    None
+    config.set("current", next)?;
+    Ok(true)
 }
 
 /// Gives the memory of old players back to the system. The C library keeps up to 13 MB of each for later.
@@ -357,9 +353,7 @@ fn serve() -> Result<()> {
                 Err(err) => {
                     eprintln!("{} is skipped: {err:#}", wanted.name);
                     broken.insert(wanted.id.clone());
-                    if let Some(next) = next(&settings, &wanted.id, &broken) {
-                        config.set("current", &next.id)?;
-                    }
+                    go_on(&config, &settings, &wanted.id, &broken)?;
                 }
             }
         }
@@ -407,9 +401,7 @@ fn serve() -> Result<()> {
             // What did not work may work now, for example after the PC slept.
             broken.clear();
             let now = settings.shown().map_or("", |now| &now.id);
-            if let Some(next) = next(&settings, now, &broken) {
-                config.set("current", &next.id)?;
-            } else if shown.is_none() {
+            if !go_on(&config, &settings, now, &broken)? && shown.is_none() {
                 continue;
             }
         }
@@ -445,9 +437,7 @@ fn serve() -> Result<()> {
         if let Some(now) = &shown {
             if stage.failed() {
                 broken.insert(now.id.clone());
-                if let Some(next) = next(&settings, &now.id, &broken) {
-                    config.set("current", &next.id)?;
-                }
+                go_on(&config, &settings, &now.id, &broken)?;
                 stage.players.clear();
                 shown = None;
             } else if now.needs_player() && stage.follow_screens(now)? {
@@ -643,25 +633,5 @@ mod tests {
         supply("BAT0", &[("status", "Discharging")]);
         assert!(on_battery(&folder));
         std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
-    fn skips_broken_ones_and_gives_up_when_all_are() {
-        let wallpaper = |id: &str| Wallpaper {
-            id: id.into(),
-            ..Wallpaper::default()
-        };
-        let settings = Settings {
-            list: ["red", "white", "blue"].map(wallpaper).into(),
-            ..Settings::default()
-        };
-        let next = |id: &str, broken: &[&str]| {
-            let broken = broken.iter().map(|id| id.to_string()).collect();
-            next(&settings, id, &broken).map(|wallpaper| wallpaper.id)
-        };
-        assert_eq!(next("red", &[]).as_deref(), Some("white"));
-        assert_eq!(next("red", &["white"]).as_deref(), Some("blue"));
-        assert_eq!(next("red", &["white", "blue"]), None);
-        assert_eq!(next("red", &["red", "white", "blue"]), None);
     }
 }

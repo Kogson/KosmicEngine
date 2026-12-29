@@ -7,8 +7,9 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
 - **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want. Drag them into the order
-  you like.
-- **Enabled**: the switch below a wallpaper. Switched off, it stays in the list but is never shown.
+  you like, or switch on "Shuffle": then they come in random order, and all of them before one comes again.
+- **Enabled**: the switch below a wallpaper. Switched off, it stays in the list but is never shown. Click it to change its
+  options anyway.
 - **Sharp.** A 4K or 1080p video on a 1440p screen is scaled with Lanczos, like in a good photo editor.
 - **No jump where a video starts again:** its end fades into its start. Videos that loop by themselves are recognized and
   stay as they are.
