@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Plays one video on one screen, on the graphics card. The pictures never leave it, see [`display`].
+//! Plays one video on one screen, on the graphics card. Only between NVIDIA's decoder and OpenGL ES, which GStreamer
+//! picks, the pictures go through the normal memory. Desktop OpenGL avoids that, but there a copy takes 8 ms: too slow for
+//! 180 pictures a second, and where the video starts again it froze.
 
 use std::{
     ffi::{c_char, c_int, c_uint, c_void},
@@ -317,15 +319,8 @@ pub fn decode_with(processor: bool, ranks: &mut Vec<(gst::ElementFactory, gst::R
 /// # Safety
 /// It and everything that uses it have to be gone before the connection.
 pub unsafe fn display(desktop: &Connection) -> Result<GLDisplayWayland> {
-    let display =
-        unsafe { GLDisplayWayland::with_display(desktop.backend().display_ptr() as usize) }
-            .context("GStreamer can't use this desktop")?;
-    // Left alone, GStreamer takes OpenGL ES. NVIDIA's decoder can't draw into that, and every picture would go to the normal
-    // memory and back.
-    if gst::ElementFactory::find("nvh264dec").is_some() {
-        display.filter_gl_api(gst_gl::GLAPI::OPENGL3);
-    }
-    Ok(display)
+    unsafe { GLDisplayWayland::with_display(desktop.backend().display_ptr() as usize) }
+        .context("GStreamer can't use this desktop")
 }
 
 /// NVIDIA's driver waits for the graphics card by asking it again and again, which took more of the processor than
