@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Makes a copy of a video that goes around: an AI draws how its end turns into its start, while both of them run on.
+//! Makes a copy of a video that goes around: an AI draws the pictures that are missing between its end and its start.
 
-use std::{fs, mem, path::Path, time::Instant};
+use std::{
+    fs, mem,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, ensure};
 use cosmic_config::{ConfigGet, ConfigSet};
@@ -10,26 +14,25 @@ use gst::ClockTime;
 use kosmicengine::Wallpaper;
 
 use crate::{
-    fps::{Colors, Folder, Job, Stopped, cover, name, notify, save},
-    loops::{Add, Both, Copy, FORMAT, Over, encoder, overlap, write},
-    player::{Video, seamless},
+    fps::{Colors, ENCODER, Folder, Job, Stopped, cover, name, notify, save},
+    loops::{Add, Both, Copy, FORMAT, Over, Way, rate, write},
+    player::{SHORTEST, Video, seamless},
+    ways::{Choice, Shot, choices, ends, seen},
 };
 
-/// So long it takes from the end to the start, as one sees it.
-const SECONDS: f32 = 1.0;
-/// So many pictures the AI draws at once. All of them would take gigabytes on the disk.
-const PIECE: usize = 24;
-/// Over this part of the way the video turns into what the AI makes of it, and back. The first pictures of the AI are a few
-/// pixels too far on their way already.
-const EDGE: f32 = 0.2;
-/// It draws one picture while so many others are written.
-const SLOWER: f64 = 40.0;
-
-/// How much of a picture is from the AI, on the way from 0 to 1
-fn drawn(part: f32) -> f32 {
-    let way = (part.min(1.0 - part) / EDGE).clamp(0.0, 1.0);
-    way * way * (3.0 - 2.0 * way)
-}
+/// It tries the ways with small pictures, and with no more than so many in a second.
+const SMALL: (u32, u32) = (640, 360);
+const RATE: f64 = 60.0;
+/// At most this part of a video is left out to find a better way, and no more than so many seconds.
+const LESS: f64 = 0.1;
+const SECONDS: f64 = 3.0;
+/// It tries one way while so many pictures are written.
+const SLOWER: f64 = 5.0;
+/// About so many more ways it tries that are hardly different from the best one.
+const MORE: usize = 18;
+/// On a way with more steps the AI has to go closer to the end and to the start. Alone it draws nothing that is less than a
+/// tenth away from them, so the first step would be a jump.
+const CLOSE: usize = 10;
 
 /// 8 bits for each number of a picture that has 10
 fn eight(ten: &[u8]) -> Vec<u8> {
@@ -47,48 +50,37 @@ impl Job {
         ensure!(!seamless(&file)?, "It already starts again without a jump");
         let screen = self.largest()?;
         let video = Video::open(&file, FORMAT)?;
+        ensure!(video.length.seconds_f32() >= SHORTEST, "It is too short");
         let size = cover(video.size().context("It has no size")?, screen);
         let colors = Colors::new(&video.colors().context("It has no colors")?);
-        let seconds = SECONDS * wallpaper.look.speed;
-        let (rate, fade) = overlap(&video, seconds)?;
-        let rate = rate.context("It does not say how many pictures a second it has")?;
-        let pictures = video.length.seconds_f64() * rate;
+        let rate = rate(&video).context("It does not say how many pictures a second it has")?;
         drop(video);
 
         let folder = file.parent().context("It has no folder")?;
         let work = Folder::new(folder.join("making"))?;
-        let nothing = work.0.join("nothing.png");
-        save(&[0; 64 * 64 * 3], (64, 64), &nothing)?;
         let part = work.0.join("around.mp4");
-        // Without the graphics card it takes minutes longer, but the AI does that as well.
-        let encoder = match encoder()? {
-            Some(encoder) => format!("video/x-raw, {FORMAT} ! {encoder}"),
-            None => {
-                "video/x-raw, format=I420_10LE ! x265enc speed-preset=medium option-string=crf=15"
-                    .into()
-            }
+        self.last = Instant::now();
+        let Ok((way, tried)) = self.best(&file, rate, &colors, &work.0)? else {
+            return Ok(Err(Stopped));
         };
+        println!("{}: {way:?}", wallpaper.name);
         let copy = Copy {
             to: &part,
             screen,
             // The AI wants all colors for every pixel.
             format: "format=Y444_10LE",
-            encoder: &format!("videoconvert dither=none n-threads=4 ! {encoder}"),
+            encoder: ENCODER,
         };
-        self.last = Instant::now();
         let mut artist = Artist {
             job: self,
             colors,
             size,
-            count: (fade * rate).round() as usize,
-            pictures,
             work: &work.0,
-            given: None,
-            waiting: Vec::new(),
-            written: 0.0,
-            drew: 0,
+            places: Vec::new(),
+            tried,
+            done: tried,
         };
-        if write(&file, seconds, &copy, &mut artist)?.is_none() {
+        if write(&file, &way, &copy, &mut artist)?.is_none() {
             return Ok(Err(Stopped));
         }
 
@@ -114,6 +106,134 @@ impl Job {
         );
         Ok(Ok(()))
     }
+
+    /// Lets the AI draw many ways from the end to the start in small pictures, and tells which one is seen least. And how
+    /// much of the whole work that was.
+    fn best(
+        &mut self,
+        file: &Path,
+        rate: f64,
+        colors: &Colors,
+        work: &Path,
+    ) -> Result<Result<(Way, f64), Stopped>> {
+        let video = Video::open(file, "format=Y444")?;
+        let size = cover(video.size().context("It has no size")?, SMALL);
+        drop(video);
+        let what = format!("format=Y444, width={}, height={}", size.0, size.1);
+        let video = Video::open(file, &what)?;
+        let all = video.length.seconds_f64() * rate;
+        let every = (rate / RATE).round().max(1.0);
+        let (pictures, second) = (all / every, (rate / every).round() as usize);
+        let most = (pictures * LESS).min(SECONDS * second as f64) as usize;
+        let every = every as usize;
+        let count = (most + second).min(pictures as usize / 2);
+        let (end, start) = ends(&video, rate, every, count)?;
+        drop(video);
+        ensure!(end.len().min(start.len()) > most + 2, "It is too short");
+
+        let mut choices = choices(&lights(&end), &lights(&start), most, second);
+        let expected = choices.len() + MORE;
+        let part = SLOWER / (expected as f64 * SLOWER + all);
+        let files = ["end.png", "start.png"].map(|name| work.join(name));
+        let mut best: Option<(f32, Choice)> = None;
+        let mut tried = 0;
+        while let Some(choice) = choices.get(tried).copied() {
+            for (shot, to) in [&end[choice.end], &start[choice.start]]
+                .into_iter()
+                .zip(&files)
+            {
+                save(&colors.rgb(&shot.planes), size, to)?;
+            }
+            let part = (tried.min(expected) as f64 * part, part);
+            let Ok(drawn) = self.between(&files, choice.between, work, part)? else {
+                return Ok(Err(Stopped));
+            };
+            let mut way = Vec::new();
+            for picture in drawn {
+                let planes = colors.planes(&image::open(picture)?.into_rgb8());
+                way.push(eight(&planes[..planes.len() / 3]));
+            }
+            let way: Vec<_> = way.iter().map(Vec::as_slice).collect();
+            let mut before = lights(&end[choice.end..]);
+            before.truncate(second);
+            before.reverse();
+            let mut after = lights(&start[choice.start..]);
+            after.truncate(second);
+            let seen = seen(&before, &way, &after, size.0 as usize);
+            println!("{choice:?}: {seen:.2}");
+            if best.is_none_or(|(least, _)| seen < least) {
+                best = Some((seen, choice));
+            }
+            tried += 1;
+            // After the last one, what is near the best one. Until nothing there is better.
+            if let Some((_, best)) = best.filter(|_| tried == choices.len()) {
+                let mut near = best.near(most);
+                near.retain(|way| !choices.contains(way));
+                choices.extend(near);
+            }
+        }
+        let (_, best) = best.context("There is no way")?;
+        let way = Way {
+            start: start[best.start].place,
+            end: end[best.end].place + ClockTime::from_seconds_f64(1.0 / rate),
+            fade: ClockTime::ZERO,
+            between: (best.between + 1) * every - 1,
+        };
+        Ok(Ok((way, expected as f64 * part)))
+    }
+
+    /// Lets the AI draw so many pictures between two others, evenly on the way from the one to the other. Tells where they
+    /// are.
+    fn between(
+        &mut self,
+        [one, other]: &[PathBuf; 2],
+        count: usize,
+        work: &Path,
+        part: (f64, f64),
+    ) -> Result<Result<Vec<PathBuf>, Stopped>> {
+        if count == 0 {
+            return Ok(Ok(Vec::new()));
+        }
+        let steps = count + 1;
+        // The AI spreads its pictures from the first one over the time of all that it gets. That is twice the way to the
+        // second one, and for the rest it only repeats that.
+        let mut draw = |one: &Path, other: &Path, to: &str, count, part| {
+            let given = Folder::new(work.join("given"))?;
+            for (at, picture) in [one, other].into_iter().enumerate() {
+                fs::hard_link(picture, name(&given.0, at))?;
+            }
+            let to = work.join(to);
+            let _ = fs::remove_dir_all(&to); // from the way before
+            fs::create_dir(&to)?;
+            let drawn = self.ask(&given.0, &to, count, part)?;
+            anyhow::Ok(drawn.map(|()| to))
+        };
+        let Ok(all) = draw(one, other, "all", steps * 2, part)? else {
+            return Ok(Err(Stopped));
+        };
+        let mut pictures: Vec<_> = (1..steps).map(|at| name(&all, at + 1)).collect();
+        if steps > CLOSE {
+            let part = (part.0 + part.1, 0.0);
+            let Ok(quarters) = draw(one, other, "quarters", 8, part)? else {
+                return Ok(Err(Stopped));
+            };
+            for (from, quarter, to) in [(one, 1, "first"), (other, 3, "last")] {
+                let quarter = name(&quarters, quarter + 1);
+                let Ok(near) = draw(from, &quarter, to, steps, part)? else {
+                    return Ok(Err(Stopped));
+                };
+                for at in (1..steps).take_while(|at| at * 4 < steps) {
+                    let place = if to == "first" { at } else { steps - at };
+                    pictures[place - 1] = name(&near, at * 2 + 1);
+                }
+            }
+        }
+        Ok(Ok(pictures))
+    }
+}
+
+fn lights(film: &[Shot]) -> Vec<&[u8]> {
+    film.iter().map(Shot::light).collect()
 }
 
 fn path(file: &Path) -> Result<String> {
@@ -126,95 +246,48 @@ struct Artist<'a> {
     job: &'a mut Job,
     colors: Colors,
     size: (u32, u32),
-    /// So many pictures it takes from the end to the start.
-    count: usize,
-    /// So many the video has.
-    pictures: f64,
     work: &'a Path,
-    given: Option<Folder>,
-    /// The places of the pictures that the AI gets next, in the video and on the way
-    waiting: Vec<(ClockTime, usize)>,
-    /// How much of the copy is written, from 0 to 1
-    written: f64,
-    drew: usize,
+    /// Where its pictures belong
+    places: Vec<ClockTime>,
+    /// How much of the work was done before, and is done now
+    tried: f64,
+    done: f64,
 }
 
 impl Over for Artist<'_> {
     fn go_on(&mut self, done: f64) -> Result<bool> {
-        self.written = done;
-        self.job.go_on(self.done(self.drew))
+        self.done = self.tried + done * (1.0 - self.tried);
+        self.job.go_on(self.done)
     }
 
     fn next(&mut self, both: Option<Both>, add: Add) -> Result<bool> {
-        if let Some(both) = &both {
-            self.give(both)?;
-        }
-        if self.waiting.is_empty() || both.is_some() && self.waiting.len() < PIECE {
+        let files = ["end.png", "start.png"].map(|name| self.work.join(name));
+        if let Some(both) = both {
+            if self.places.is_empty() {
+                for (picture, to) in [&*both.end, both.start].into_iter().zip(&files) {
+                    let rgb = self.colors.rgb(&eight(&picture.map_readable()?));
+                    save(&rgb, self.size, to)?;
+                }
+            }
+            self.places.push(both.place);
             return Ok(true);
         }
-        self.draw(add)
-    }
-}
-
-impl Artist<'_> {
-    fn done(&self, drew: usize) -> f64 {
-        let all = self.pictures + self.count as f64 * SLOWER;
-        (self.written * self.pictures + drew as f64 * SLOWER) / all
-    }
-
-    /// The AI spreads its pictures evenly over all that it gets, two by two. With one more than two for each, the first one
-    /// lies on the first of its two, and each one after it a bit further on its way to the second: just what this needs. It
-    /// takes no time to go from nothing to nothing where other pieces are.
-    fn give(&mut self, both: &Both) -> Result<()> {
-        let given = match &mut self.given {
-            Some(given) => given,
-            given => {
-                let folder = Folder::new(self.work.join("given"))?;
-                for picture in 0..=self.count * 2 {
-                    fs::hard_link(self.work.join("nothing.png"), name(&folder.0, picture))?;
-                }
-                given.insert(folder)
-            }
-        };
-        let at = (both.part * self.count as f32).round() as usize;
-        let after = self.waiting.last().is_none_or(|last| last.1 < at);
-        ensure!(after && at < self.count, "Its pictures come unevenly");
-        for (picture, which) in [(&*both.end, 0), (both.start, 1)] {
-            let to = name(&given.0, at * 2 + which);
-            fs::remove_file(&to)?; // or it would write into all of them
-            let rgb = self.colors.rgb(&eight(&picture.map_readable()?));
-            save(&rgb, self.size, &to)?;
-        }
-        self.waiting.push((both.place, at));
-        Ok(())
-    }
-
-    fn draw(&mut self, add: Add) -> Result<bool> {
-        let given = self.given.take().context("The AI has nothing to do")?;
-        let new = Folder::new(self.work.join("new"))?;
-        let waiting = mem::take(&mut self.waiting);
-        let done = self.done(self.drew);
-        self.drew += waiting.len();
-        let part = (done, self.done(self.drew) - done);
-        if (self.job.ask(&given.0, &new.0, self.count, part)?).is_err() {
+        let count = self.places.len();
+        let Ok(drawn) = self
+            .job
+            .between(&files, count, self.work, (self.done, 0.0))?
+        else {
             return Ok(false);
-        }
-        for (place, at) in waiting {
-            if !self.job.go_on(self.done(self.drew))? {
+        };
+        for (place, picture) in self.places.iter().zip(drawn) {
+            if !self.job.go_on(self.done)? {
                 return Ok(false);
             }
-            let way = at as f32 / self.count as f32;
-            let mut rgb = image::open(name(&new.0, at + 1))?.into_rgb8().into_raw();
-            let drawn = drawn(way);
-            if drawn < 1.0 {
-                let real = name(&given.0, at * 2 + usize::from(way > 0.5));
-                let real = image::open(real)?.into_rgb8();
-                for (color, real) in rgb.iter_mut().zip(real.iter()) {
-                    let (ours, real) = (f32::from(*color), f32::from(*real));
-                    *color = (real + (ours - real) * drawn).round() as u8;
-                }
-            }
-            add(place, gst::Buffer::from_mut_slice(self.colors.planes(&rgb)))?;
+            let rgb = image::open(picture)?.into_rgb8();
+            add(
+                *place,
+                gst::Buffer::from_mut_slice(self.colors.planes(&rgb)),
+            )?;
         }
         Ok(true)
     }
@@ -224,17 +297,6 @@ impl Artist<'_> {
 mod tests {
     use super::*;
     use gst_video::VideoColorimetry;
-
-    #[test]
-    fn begins_and_ends_with_the_video_itself() {
-        let parts = [0.0, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 1.0].map(drawn);
-        assert_eq!(parts[..1], [0.0]);
-        assert!((parts[2] - 0.5).abs() < 0.001 && parts[1] > 0.0 && parts[1] < 0.25);
-        assert_eq!(parts[3..6], [1.0; 3]);
-        for (one, other) in parts.iter().zip(parts.iter().rev()) {
-            assert!((one - other).abs() < 0.001);
-        }
-    }
 
     #[test]
     fn colors_stay_the_same_on_the_way_to_the_ai() {

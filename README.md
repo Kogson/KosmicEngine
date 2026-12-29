@@ -19,8 +19,8 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 - **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
 - **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.
-- **A real loop, if you want:** the same AI can draw how the end of a video turns into its start, while both run on. Nothing
-  is there twice, like in a fade.
+- **A real loop, if you want:** the same AI can draw the pictures that are missing between the end of a video and its start.
+  Nothing is there twice, like in a fade.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
   wallpaper pauses and leaves the graphics card's memory to it. It can also pause for maximized windows and on battery,
   show fewer pictures a second, or draw in a lower resolution. A picture without effects costs nothing.

@@ -338,7 +338,7 @@ impl Page {
             (
                 "No jump where it starts again",
                 "Create loop",
-                "An AI draws how the end turns into the start. That takes a few minutes, but only once",
+                "An AI draws what is missing between the end and the start. That takes 5 minutes or longer, but only once",
             )
         };
         let button = widget::button::text(button).on_press_maybe((!goes_on).then_some(make));

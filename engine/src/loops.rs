@@ -5,6 +5,7 @@
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
+    mem::ManuallyDrop,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -32,7 +33,7 @@ pub const FORMAT: &str = "format=P010_10LE";
 const FREE: u64 = 1 << 30;
 
 /// The first one that works here
-pub fn encoder() -> Result<Option<&'static str>> {
+fn encoder() -> Result<Option<&'static str>> {
     gst::init()?;
     let works = |encoder: &&str| {
         let what = format!("video/x-raw, {FORMAT}, width=1280, height=720, framerate=30/1");
@@ -144,7 +145,8 @@ pub fn make(id: &str, screen: (u32, u32)) -> Result<()> {
         format: FORMAT,
         encoder: encoder()?.context("The graphics card has no H.265 encoder")?,
     };
-    let made = write(file, fade(&wallpaper), &copy, &mut Fade(&mut go_on));
+    let way = Way::fade(&Video::open(file, FORMAT)?, fade(&wallpaper))?;
+    let made = write(file, &way, &copy, &mut Fade(&mut go_on));
     if let Ok(Some(start)) = made {
         let copy = folder.join(format!("{name}{}.mp4", start.mseconds()));
         fs::rename(part, &copy)?;
@@ -202,61 +204,107 @@ pub struct Copy<'a> {
     pub encoder: &'a str,
 }
 
-/// So many pictures a second, if the video says that. And so many seconds of its end belong to its start as well, a whole
-/// number of pictures: then those of both are due together.
-pub fn overlap(video: &Video, seconds: f32) -> Result<(Option<f64>, f64)> {
-    let length = video.length.seconds_f64();
-    ensure!(length >= f64::from(SHORTEST), "It is too short");
-    let rate = video.rate().filter(|rate| rate.numer() > 0);
-    let rate = rate.map(|rate| f64::from(rate.numer()) / f64::from(rate.denom()));
-    let fade = f64::from(seconds).min(length / 4.0);
-    let whole = |rate: f64| (fade * rate).round().max(1.0) / rate;
-    Ok((rate, rate.map_or(fade, whole)))
+/// So many pictures a second, if the video says that
+pub fn rate(video: &Video) -> Option<f64> {
+    let rate = video.rate().filter(|rate| rate.numer() > 0)?;
+    Some(f64::from(rate.numer()) / f64::from(rate.denom()))
 }
 
-/// Writes the video from its picture on, once around: its end goes over into its start, for `seconds`. Tells where in the
-/// video that is, or `None` if it should not go on.
+/// Where a copy leaves the end of its video, and how it gets to the start
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way {
+    /// What is before and after these places in the video is left out.
+    pub start: ClockTime,
+    pub end: ClockTime,
+    /// For so long the end and the start run on together.
+    pub fade: ClockTime,
+    /// Or so many pictures come between the last one and the first one.
+    pub between: usize,
+}
+
+impl Way {
+    /// Nothing is left out, and both run on together for so many seconds. That is a whole number of pictures: then those of
+    /// both are due together.
+    fn fade(video: &Video, seconds: f32) -> Result<Self> {
+        let length = video.length.seconds_f64();
+        ensure!(length >= f64::from(SHORTEST), "It is too short");
+        let fade = f64::from(seconds).min(length / 4.0);
+        let whole = |rate: f64| (fade * rate).round().max(1.0) / rate;
+        Ok(Self {
+            start: ClockTime::ZERO,
+            end: video.length,
+            fade: ClockTime::from_seconds_f64(rate(video).map_or(fade, whole)),
+            between: 0,
+        })
+    }
+}
+
+/// Writes the video from its picture on, once around: its end goes over into its start. Tells where in the video that is, or
+/// `None` if it should not go on.
 pub fn write(
     file: &Path,
-    seconds: f32,
+    way: &Way,
     copy: &Copy,
     over: &mut dyn Over,
 ) -> Result<Option<ClockTime>> {
     let video = Video::open(file, copy.format)?;
     ensure!(video.square(), "Its pixels are no squares");
-    let (rate, fade) = overlap(&video, seconds)?;
+    let step = rate(&video).map(|rate| ClockTime::from_seconds_f64(1.0 / rate));
     let (width, height) = cover(video.size().context("It has no size")?, copy.screen);
     let what = format!("{}, width={width}, height={height}", copy.format);
     drop(video);
 
     let video = Video::open(file, &what)?;
-    let fade = ClockTime::from_seconds_f64(fade);
-    let near = ClockTime::from_seconds_f64(rate.map_or(0.001, |rate| 0.5 / rate));
-    // Here the start of the video begins to come in.
-    let turn = video.length - fade;
+    let step = step.unwrap_or(ClockTime::from_mseconds(2));
+    let near = step / 2;
+    // Here the start of the video begins to come in, and with the new pictures it is that much later.
+    let turn = way.end - way.fade;
+    let new = step * way.between as u64;
 
     let (how, place) = its_picture(file, video.length);
     video.go_to(how, place)?;
     let mut now = video.next_at()?;
     // The pictures in the fade are not there alone.
-    if now.as_ref().is_none_or(|(place, _)| *place + near < fade) {
-        video.go_to(gst::SeekFlags::ACCURATE, fade)?;
+    let alone = way.start + way.fade;
+    if now.as_ref().is_none_or(|(place, _)| *place + near < alone) {
+        video.go_to(gst::SeekFlags::ACCURATE, alone)?;
         now = video.next_at()?;
     }
     let (first, sample) = now.as_ref().context("There is no picture in it")?;
     let first = *first;
     let caps = sample.caps_owned().context("It has no format")?;
-    let output = Output::new(copy.to, copy.encoder, &caps)?;
+    // Left as it is when this ends early: switched off, the processor would still work through all pictures it has, and the
+    // program is over then anyway.
+    let output = ManuallyDrop::new(Output::new(copy.to, copy.encoder, &caps)?);
     let mut add = |place: ClockTime, mut picture: gst::Buffer| {
         let data = picture.make_mut();
         data.set_pts(place - first);
         data.set_dts(None);
         output.add(picture)
     };
-    let done = |place: ClockTime| (place - first).seconds_f64() / turn.seconds_f64();
+    let all = (turn + new - way.start).seconds_f64();
+    let done = |place: ClockTime| (place - first).seconds_f64() / all;
 
+    // Goes on in the start of the video, up to the picture at that place.
+    let begin = |start: Option<(Video, _)>, place: ClockTime| {
+        let (video, mut now) = match start {
+            Some((video, picture)) => (video, Some(picture)),
+            None => (Video::open(file, &what)?, None),
+        };
+        loop {
+            match now {
+                Some((at, sample)) if at + near >= place => {
+                    break anyhow::Ok((video, (at, sample)));
+                }
+                _ => now = Some(video.next_at()?.context("It ends too early")?),
+            }
+        }
+    };
     let mut start = None;
-    while let Some((place, sample)) = now {
+    let mut last = None;
+    while let Some((place, sample)) = now
+        && place + near < way.end
+    {
         if !over.go_on(done(place))? {
             return Ok(None);
         }
@@ -264,47 +312,53 @@ pub fn write(
         drop(sample);
         if place + near >= turn {
             let inside = place.saturating_sub(turn);
-            let (video, other) = match &mut start {
-                Some(start) => start,
-                start => {
-                    let video = Video::open(file, &what)?;
-                    let other = video.next_at()?.context("There is no picture in it")?;
-                    start.insert((video, other))
-                }
-            };
-            while other.0 + near < inside {
-                *other = video.next_at()?.context("It ends too early")?;
-            }
+            let there = begin(start.take(), way.start + inside)?;
+            let (_, (_, other)) = start.insert(there);
             let both = Both {
                 place,
                 end: picture,
-                start: other.1.buffer().context("A picture is empty")?,
-                part: inside.seconds_f32() / fade.seconds_f32(),
+                start: other.buffer().context("A picture is empty")?,
+                part: inside.seconds_f32() / way.fade.seconds_f32(),
             };
             if !over.next(Some(both), &mut add)? {
                 return Ok(None);
             }
         } else {
+            last = Some(picture.clone());
             add(place, picture)?;
         }
         now = video.next_at()?;
     }
     drop(video);
+    let (video, other) = begin(start, way.start)?;
+    for picture in 0..way.between {
+        let both = Both {
+            place: turn + step * picture as u64,
+            end: last.clone().context("It is shorter than it says")?,
+            start: other.1.buffer().context("A picture is empty")?,
+            part: (picture + 1) as f32 / (way.between + 1) as f32,
+        };
+        if !over.next(Some(both), &mut add)? {
+            return Ok(None);
+        }
+    }
     if !over.next(None, &mut add)? {
         return Ok(None);
     }
-    // Then the start alone, up to where the copy began
-    let (video, _) = start.context("It is shorter than it says")?;
-    while let Some((place, sample)) = video.next_at()?
+    // Then the start alone, up to where the copy began. The first one was in the fade already.
+    let mut now = match way.fade.is_zero() {
+        true => Some(other),
+        false => video.next_at()?,
+    };
+    while let Some((place, sample)) = now
         && place + near < first
     {
-        if !over.go_on(done(turn + place))? {
+        let there = turn + new + (place - way.start);
+        if !over.go_on(done(there))? {
             return Ok(None);
         }
-        add(
-            turn + place,
-            sample.buffer_owned().context("A picture is empty")?,
-        )?;
+        add(there, sample.buffer_owned().context("A picture is empty")?)?;
+        now = video.next_at()?;
     }
     Ok(output.finish(&mut || over.go_on(1.0))?.then_some(first))
 }
@@ -464,7 +518,8 @@ mod tests {
             format: FORMAT,
             encoder,
         };
-        write(file, seconds, &copy, &mut Fade(|| Ok(go_on)))
+        let way = Way::fade(&Video::open(file, FORMAT)?, seconds)?;
+        write(file, &way, &copy, &mut Fade(|| Ok(go_on)))
     }
 
     /// Keeps what it gets and adds the pictures of the start all at once, like the AI.
@@ -496,9 +551,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pictures_between_can_come_later() {
-        let folder = Folder::new("later");
+    /// Which pictures of the ramp are in its copy, and how far each one that `Later` got was on the way
+    fn later(name: &str, way: impl Fn(&Video) -> Way) -> (Vec<usize>, Vec<f32>) {
+        let folder = Folder::new(name);
         let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
         ramp(&file);
         let copy = Copy {
@@ -507,14 +562,9 @@ mod tests {
             format: "format=Y444_10LE",
             encoder: ENCODER,
         };
+        let way = way(&Video::open(&file, FORMAT).unwrap());
         let mut later = Later::default();
-        write(&file, 0.5, &copy, &mut later).unwrap();
-        let parts: Vec<_> = later
-            .parts
-            .iter()
-            .map(|part| (part * 10.0).round())
-            .collect();
-        assert_eq!(parts, [0.0, 2.0, 4.0, 6.0, 8.0]);
+        write(&file, &way, &copy, &mut later).unwrap();
         assert!(later.done.is_sorted() && later.done[0] == 0.0);
         assert!(
             later
@@ -524,11 +574,45 @@ mod tests {
         );
         let video = Video::open(&to, "format=GRAY8").unwrap();
         let mut seen = Vec::new();
-        while let Some(picture) = video.next().unwrap() {
-            let light = picture.map_readable().unwrap()[64 * 32 + 32];
+        while let Some((place, picture)) = video.next_at().unwrap() {
+            assert_eq!(place.mseconds(), seen.len() as u64 * 100);
+            let light = picture.buffer().unwrap().map_readable().unwrap()[64 * 32 + 32];
             seen.push(((f32::from(light) - 40.0) / 4.0).round() as usize);
         }
+        (seen, later.parts)
+    }
+
+    #[test]
+    fn pictures_between_can_come_later() {
+        let (seen, parts) = later("later", |video| Way::fade(video, 0.5).unwrap());
         assert_eq!(seen, (10..35).chain(0..10).collect::<Vec<_>>());
+        let parts: Vec<_> = parts.iter().map(|part| (part * 10.0).round()).collect();
+        assert_eq!(parts, [0.0, 2.0, 4.0, 6.0, 8.0]);
+    }
+
+    #[test]
+    fn new_pictures_come_between_the_last_and_the_first_one() {
+        let way = |start, end, fade, between| {
+            let place = |picture| ClockTime::from_mseconds(100) * picture;
+            move |_: &Video| Way {
+                start: place(start),
+                end: place(end),
+                fade: place(fade),
+                between,
+            }
+        };
+        let (seen, parts) = later("between", way(2, 38, 0, 3));
+        assert_eq!(parts, [0.25, 0.5, 0.75]);
+        // `Later` puts the first one there.
+        let new = [2; 3].into_iter();
+        assert_eq!(seen, (10..38).chain(new).chain(2..10).collect::<Vec<_>>());
+        let (seen, parts) = later("cut", way(2, 38, 0, 0));
+        assert!(parts.is_empty());
+        assert_eq!(seen, (10..38).chain(2..10).collect::<Vec<_>>());
+        // And a fade can leave something out as well.
+        let (seen, parts) = later("left-out", way(3, 36, 4, 0));
+        assert_eq!(parts, [0.0, 0.25, 0.5, 0.75]);
+        assert_eq!(seen, (10..32).chain(3..10).collect::<Vec<_>>());
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod loops;
 mod player;
 mod screen;
 mod smooth;
+mod ways;
 
 use std::{
     collections::HashSet,

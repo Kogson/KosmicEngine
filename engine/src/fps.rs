@@ -33,6 +33,9 @@ const MODEL: &str = "rife-v4.18";
 /// The first look is at small pictures, in blocks.
 const SMALL: (usize, usize) = (960, 540);
 const BLOCK: usize = 20;
+/// 10 bits, or skies and fog get stripes. This takes longer than the AI, but only once.
+pub const ENCODER: &str = "videoconvert dither=none ! video/x-raw, format=I420_10LE \
+                           ! x265enc speed-preset=slower option-string=crf=15";
 /// How often it looks whether it should go on
 pub const STEP: Duration = Duration::from_millis(500);
 
@@ -387,9 +390,6 @@ struct Writer {
 
 impl Writer {
     fn new(to: &Path, size: (u32, u32), colors: Colors, rate: f64) -> Result<Self> {
-        // 10 bits, or skies and fog get stripes. This takes longer than the AI, but only once.
-        let encoder = "videoconvert dither=none ! video/x-raw, format=I420_10LE \
-                       ! x265enc speed-preset=slower option-string=crf=15";
         let framerate = gst::Fraction::approximate_f64(rate).context("Its rate is strange")?;
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "Y444_10LE")
@@ -399,7 +399,7 @@ impl Writer {
             .field("framerate", framerate)
             .build();
         Ok(Self {
-            output: Output::new(to, encoder, &caps)?,
+            output: Output::new(to, ENCODER, &caps)?,
             size,
             colors,
             rate,
@@ -784,11 +784,14 @@ impl Job {
     ) -> Result<Option<bool>> {
         let process = Pid::from_child(artist);
         let mut paused = false;
+        let start = Instant::now();
         loop {
             if let Some(status) = artist.try_wait()? {
                 return Ok(Some(status.success()));
             }
-            self.screen.wait(&self.bell, Some(STEP))?;
+            // Small pictures are ready long before the first step is over.
+            let soon = Duration::from_millis(20) + start.elapsed() / 4;
+            self.screen.wait(&self.bell, Some(soon.min(STEP)))?;
             if !paused {
                 self.worked += self.last.elapsed();
             }
