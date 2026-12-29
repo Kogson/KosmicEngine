@@ -16,6 +16,8 @@ const LENGTHS: [f32; 6] = [0.35, 0.5, 0.65, 0.8, 1.0, 1.2];
 const BLOCK: usize = 10;
 /// Less than that is no movement.
 const NOISE: f32 = 0.05;
+/// So much changes in a block from one picture to the next only because its numbers are rounded.
+const ROUNDED: f32 = 0.35;
 
 /// A small picture of a video, in three planes
 pub struct Shot {
@@ -222,13 +224,13 @@ impl Feel {
     }
 }
 
-/// How much more there is of something than usual, all of it together
-fn too_much(now: &[Vec<f32>], before: &[Vec<f32>], after: &[Vec<f32>]) -> f32 {
+/// How much more there is of something than usual, all of it together. Less than `least` nobody sees.
+fn too_much(now: &[Vec<f32>], before: &[Vec<f32>], after: &[Vec<f32>], least: f32) -> f32 {
     let usual = || before.iter().chain(after);
     let more = |block: usize| {
         let mut usual: Vec<f32> = usual().map(|blocks| blocks[block]).collect();
         usual.sort_by(f32::total_cmp);
-        let high = usual[(usual.len() - 1) * 19 / 20];
+        let high = usual[(usual.len() - 1) * 19 / 20].max(least);
         now.iter().map(|now| (now[block] - high).max(0.0)).sum()
     };
     let more: Vec<f32> = (0..now[0].len()).map(more).collect();
@@ -246,8 +248,8 @@ pub fn seen(before: &[&[u8]], way: &[&[u8]], after: &[&[u8]], width: usize) -> f
     let now = Feel::of(&near.copied().collect::<Vec<_>>(), width);
     let (before, after) = (Feel::of(before, width), Feel::of(after, width));
     let steps = &now.steps[1..=way.len() + 1];
-    let fast = too_much(steps, &before.steps, &after.steps);
-    let uneven = too_much(&now.jerks, &before.jerks, &after.jerks);
+    let fast = too_much(steps, &before.steps, &after.steps, ROUNDED);
+    let uneven = too_much(&now.jerks, &before.jerks, &after.jerks, ROUNDED * 2.0);
 
     // What is usual turns from that of the end into that of the start.
     let quarter = |all: usize| (all / 4).max(1);
@@ -380,5 +382,16 @@ mod tests {
         let still = vec![stripes(0.0); 20];
         let still = super::seen(&all(&still), &all(&still), &all(&still), WIDTH);
         assert!(still.is_finite() && still < 0.1, "{still}");
+        // Nobody sees that the AI rounds the numbers of some pixels in another way.
+        let still = vec![stripes(0.0); 20];
+        let mut rounded = still[..5].to_vec();
+        for pixel in rounded
+            .iter_mut()
+            .flat_map(|film| film.iter_mut().step_by(3))
+        {
+            *pixel += 1;
+        }
+        let rounded = super::seen(&all(&still), &all(&rounded), &all(&still), WIDTH);
+        assert!(rounded < 0.1, "{rounded}");
     }
 }
