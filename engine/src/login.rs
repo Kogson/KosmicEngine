@@ -76,6 +76,16 @@ pub fn leave(mut settings: Settings, folder: &Path, state: &Path) -> io::Result<
     background::write(state, &clear)
 }
 
+/// Puts the picture there again after a restart in the same session. COSMIC only does that for a new one, and until then
+/// everything that asks what is on the screen gets the clear one.
+pub fn take_back(picture: &Path, state: &Path) -> io::Result<()> {
+    let Some(shows) = background::read(state)? else {
+        return Ok(());
+    };
+    let picture = format!("{:?}", picture.to_string_lossy());
+    background::write(state, &shows.replace(&format!("{CLEAR:?}"), &picture))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +128,15 @@ mod tests {
             0o644
         );
         assert_eq!(read(&state), before.replace("/sea.jpg", CLEAR));
+
+        // The service starts again in the same session.
+        take_back(Path::new("/sea.jpg"), &state).unwrap();
+        assert_eq!(read(&state), before);
+        // What COSMIC wrote stays, and there may be nothing at all.
+        take_back(Path::new("/lake.jpg"), &state).unwrap();
+        assert_eq!(read(&state), before);
+        take_back(Path::new("/lake.jpg"), &home.join("nothing")).unwrap();
+        assert!(!home.join("nothing").exists());
 
         // With a look there is another picture. An older login screen only knows the first one.
         settings.list[0].look.hue = 0.5;

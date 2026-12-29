@@ -365,8 +365,15 @@ fn serve() -> Result<()> {
     }
     hurry();
     let config = config()?;
+    let settings = read(&config);
+    // Before anything slow, because Kosmic's themes take their colors from that picture.
+    if let Some(now) = settings.shown().filter(|_| settings.on)
+        && let Err(err) = login::take_back(&now.picture(), &cosmic_shows())
+    {
+        eprintln!("COSMIC's note about the wallpaper stays as it is: {err}");
+    }
     gst::init()?;
-    if !read(&config).graphics.processor {
+    if !settings.graphics.processor {
         std::thread::spawn(player::load_decoders);
     }
     let mut stage = Stage::new()?;

@@ -116,7 +116,7 @@ fn remove(file: &Path) -> io::Result<()> {
     }
 }
 
-fn read(file: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read(file: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(file) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
