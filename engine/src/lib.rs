@@ -241,6 +241,9 @@ pub struct Wallpaper {
     pub light: bool,
     #[serde(default)]
     pub look: Look,
+    /// It stays in the list, but it is never shown.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl Wallpaper {
@@ -306,17 +309,19 @@ impl Settings {
         self
     }
 
-    /// The one that `current` means. Nothing was chosen yet, or it is gone: the first one.
+    /// The one that `current` means. Nothing was chosen yet, or it is gone: the first one. It is disabled: the next one.
     pub fn shown(&self) -> Option<&Wallpaper> {
-        let current = (self.list.iter()).find(|wallpaper| wallpaper.id == self.current);
-        current.or(self.list.first())
+        let mut enabled = self.list.iter().filter(|wallpaper| !wallpaper.disabled);
+        let current = enabled.find(|wallpaper| wallpaper.id == self.current);
+        current.or_else(|| self.after(&self.current))
     }
 
-    /// The one that comes after `id`, if there is another one.
+    /// The one that comes after `id`, if there is another one that is not disabled.
     pub fn after(&self, id: &str) -> Option<&Wallpaper> {
         let now = self.list.iter().position(|wallpaper| wallpaper.id == id);
-        let next = now.map_or(0, |now| (now + 1) % self.list.len());
-        self.list.get(next).filter(|_| now != Some(next))
+        let (before, rest) = self.list.split_at(now.map_or(0, |now| now + 1));
+        let mut others = rest.iter().chain(before);
+        others.find(|wallpaper| !wallpaper.disabled && wallpaper.id != id)
     }
 }
 
@@ -496,5 +501,21 @@ mod tests {
         assert_eq!(next(&["red"], "").as_deref(), Some("red"));
         assert_eq!(next(&["red"], "red"), None);
         assert_eq!(next(&[], "red"), None);
+    }
+
+    #[test]
+    fn a_disabled_one_is_never_shown() {
+        let mut settings = settings(&["red", "white", "blue"]);
+        let id = |wallpaper: Option<&Wallpaper>| wallpaper.map(|wallpaper| wallpaper.id.clone());
+        settings.list[0].disabled = true;
+        assert_eq!(id(settings.shown()).as_deref(), Some("white")); // nothing was chosen
+        assert_eq!(id(settings.after("blue")).as_deref(), Some("white"));
+        settings.current = "white".into();
+        settings.list[1].disabled = true;
+        assert_eq!(id(settings.shown()).as_deref(), Some("blue")); // the next one, not the first
+        assert_eq!(settings.after("blue"), None); // there is no other one
+        settings.list[2].disabled = true;
+        assert_eq!(settings.shown(), None);
+        assert_eq!(settings.after("red"), None);
     }
 }

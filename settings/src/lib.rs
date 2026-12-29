@@ -102,6 +102,7 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
         color: [0.0; 3],
         light: false,
         look,
+        disabled: false,
     })
 }
 
@@ -227,6 +228,8 @@ pub enum Message {
     Added(Result<Wallpaper, String>),
     Remove(String),
     Show(String),
+    /// Whether this one is ever shown
+    Enable(String, bool),
     /// All of them, by their ids
     Order(Vec<String>),
     /// The wallpaper that is shown looks like this now.
@@ -339,6 +342,15 @@ impl Page {
         }
     }
 
+    /// Without a choice the first one is shown, and that can become another one. This makes it the choice.
+    fn keep_shown(&mut self) {
+        if let Some(shown) = self.settings.shown().map(|shown| shown.id.clone())
+            && shown != self.settings.current
+        {
+            let _ = self.update(Message::Show(shown));
+        }
+    }
+
     fn change_looks(&mut self, new: impl Fn(&Wallpaper) -> Option<Look>) -> Task<Message> {
         for wallpaper in &mut self.settings.list {
             if let Some(look) = new(wallpaper) {
@@ -389,13 +401,18 @@ impl Page {
                 self.settings.current.clone_from(&id);
                 self.save("current", id);
             }
-            Message::Order(ids) => {
-                // Without a choice the first one is shown. This comes before the list, or the service shows the new first one.
-                if let Some(shown) = self.settings.shown().map(|shown| shown.id.clone())
-                    && shown != self.settings.current
-                {
-                    let _ = self.update(Message::Show(shown));
+            Message::Enable(id, on) => {
+                self.keep_shown(); // enabling the first one must not show it instead
+                self.read_list();
+                let mut list = self.settings.list.iter_mut();
+                if let Some(wallpaper) = list.find(|wallpaper| wallpaper.id == id) {
+                    wallpaper.disabled = !on;
                 }
+                self.save_list();
+                self.keep_shown();
+            }
+            Message::Order(ids) => {
+                self.keep_shown(); // before the list, or the service shows the new first one
                 self.read_list();
                 let place = |id: &String| ids.iter().position(|other| other == id);
                 // One that another window just added stays at the end.
@@ -619,6 +636,30 @@ mod tests {
         assert_eq!(ids(&window(&test.0)), ids(&one));
         // Without a choice the first one is shown, and that would be another one now.
         assert_eq!(window(&test.0).settings.shown().unwrap().id, "sea");
+    }
+
+    #[test]
+    fn a_wallpaper_can_be_disabled_without_removing_it() {
+        let test = Test::new("disabled", "");
+        let mut page = window(&test.0);
+        for id in ["sea", "sky", "sun"] {
+            let _ = page.update(wallpaper(id));
+        }
+        let saved = || window(&test.0).settings;
+        let _ = page.update(Message::Enable("sky".into(), false));
+        assert_eq!(ids(&page), ["sea", "sky", "sun"]);
+        assert!(saved().list[1].disabled);
+        assert_eq!(saved().shown().unwrap().id, "sea");
+        let _ = page.update(Message::Enable("sea".into(), false));
+        assert_eq!(saved().shown().unwrap().id, "sun");
+        // What is on the screen stays there.
+        let _ = page.update(Message::Enable("sea".into(), true));
+        assert_eq!(saved().shown().unwrap().id, "sun");
+        let _ = page.update(Message::Enable("sea".into(), false));
+        let _ = page.update(Message::Enable("sun".into(), false));
+        assert_eq!(saved().shown(), None);
+        let _ = page.update(Message::Enable("sky".into(), true));
+        assert_eq!(saved().shown().unwrap().id, "sky");
     }
 
     #[test]

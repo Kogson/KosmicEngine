@@ -325,7 +325,7 @@ fn serve() -> Result<()> {
     let mut below = Below::default();
     let mut fullscreen_since = None;
     loop {
-        if !settings.on || settings.list.is_empty() {
+        if !settings.on || settings.shown().is_none() {
             if shown.take().is_some() || before.exists() {
                 background::bring_back(&cosmic(), &before)?;
                 stage.fade_to(Vec::new(), Duration::from_secs_f32(settings.graphics.fade))?;
@@ -402,7 +402,7 @@ fn serve() -> Result<()> {
             paused = None;
             continue;
         }
-        let on = settings.on && !settings.list.is_empty();
+        let on = settings.on && settings.shown().is_some();
         if on && clock.due(awake, fullscreen) {
             // What did not work may work now, for example after the PC slept.
             broken.clear();

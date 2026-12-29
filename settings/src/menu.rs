@@ -76,11 +76,11 @@ impl Page {
     }
 
     fn change(&self, wide: bool) -> Element<'_, Message> {
-        let Settings {
-            on, minutes, list, ..
-        } = &self.settings;
+        let Settings { on, minutes, .. } = &self.settings;
+        let shown = self.settings.shown();
+        let others = shown.is_some_and(|shown| self.settings.after(&shown.id).is_some());
         let next = widget::button::text("Next now")
-            .on_press_maybe((*on && list.len() > 1).then_some(Message::Next));
+            .on_press_maybe((*on && others).then_some(Message::Next));
         beside(
             vec![
                 hint(
@@ -149,7 +149,8 @@ impl Page {
         let space = cosmic::theme::spacing();
         let list = &self.settings.list;
         let name = match (self.adding.len(), shown) {
-            (0, None) => "Add videos, gifs and pictures".into(),
+            (0, None) if list.is_empty() => "Add videos, gifs and pictures".into(),
+            (0, None) => "No wallpaper is enabled".into(),
             (0, Some(shown)) => shown.name.clone(),
             (1, _) => "Adding a wallpaper…".into(),
             (count, _) => format!("Adding {count} wallpapers…"),
@@ -172,13 +173,35 @@ impl Page {
         }
         let pictures = list.iter().map(|wallpaper| {
             let small = kosmicengine::folder().join(&wallpaper.id).join("small.jpg");
-            let picture = widget::button::image(small)
-                .name(wallpaper.name.as_str())
-                .width(Length::Fixed(112.0))
-                .height(Length::Fixed(63.0))
-                .selected(shown.is_some_and(|shown| shown.id == wallpaper.id))
-                .on_press(Message::Show(wallpaper.id.clone()));
-            (wallpaper.id.clone(), picture.into())
+            let (width, height) = (Length::Fixed(112.0), Length::Fixed(63.0));
+            let picture: Element<_> = if wallpaper.disabled {
+                widget::image(small)
+                    .border_radius([9.0; 4])
+                    .opacity(0.3)
+                    .width(width)
+                    .height(height)
+                    .into()
+            } else {
+                widget::button::image(small)
+                    .name(wallpaper.name.as_str())
+                    .width(width)
+                    .height(height)
+                    .selected(shown.is_some_and(|shown| shown.id == wallpaper.id))
+                    .on_press(Message::Show(wallpaper.id.clone()))
+                    .into()
+            };
+            let id = wallpaper.id.clone();
+            let enabled = widget::toggler(!wallpaper.disabled)
+                .on_toggle(move |on| Message::Enable(id.clone(), on));
+            let both = widget::column::with_capacity(2)
+                .push(picture)
+                .push(hint(
+                    enabled,
+                    "Enabled. Switched off, it stays here but is never shown",
+                ))
+                .align_x(Alignment::Center)
+                .spacing(space.space_xxs);
+            (wallpaper.id.clone(), both.into())
         });
         let pictures = widget::reorderable_flex_row(Message::Order)
             .extend(pictures)
