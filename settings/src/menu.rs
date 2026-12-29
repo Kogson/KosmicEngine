@@ -26,9 +26,9 @@ const FITS: [Fit; 3] = [Fit::Fill, Fit::Whole, Fit::Stretch];
 const FIT_NAMES: [&str; 3] = ["Fill the screen", "Show all of it", "Stretch"];
 const DECODERS: [&str; 2] = ["Graphics card", "Processor"];
 /// Two options fit next to each other from this width on
-const WIDE: f32 = 560.0;
-/// As wide as the longest label, so what comes after them is in line
-const LABEL: Length = Length::Fixed(88.0);
+const WIDE: f32 = 640.0;
+/// Wider than the longest label in fonts like DejaVu Serif, so what comes after them is in line
+const LABEL: Length = Length::Fixed(104.0);
 /// The same for all options, so the ones next to each other are in line
 const ROW: Length = Length::Fixed(30.0);
 
@@ -588,7 +588,7 @@ fn slider<'a>(
         .push(
             widget::text::body(text)
                 .align_x(Alignment::End)
-                .width(Length::Fixed(52.0)),
+                .width(Length::Fixed(64.0)),
         )
         .align_y(Alignment::Center)
         .spacing(cosmic::theme::spacing().space_xxs)
