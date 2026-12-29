@@ -219,18 +219,18 @@ fn filmed(video: &[Glance], film: Film) -> Film {
     }
 }
 
-/// How many pictures there are for each one of the film: as many as the screen can show. Only halves, so a piece of the
+/// How many pictures there are for each one of the film: as many as the screen can show. Only quarters, so a piece of the
 /// film gets a whole number of them.
 fn times(film: f64, screen: f64) -> f64 {
     // The screen of a 180 Hz monitor can have 179.98.
-    ((screen + 0.1) / film * 2.0).floor() / 2.0
+    ((screen + 0.1) / film * 4.0).floor() / 4.0
 }
 
 /// A part of the film that the AI works on at once
 struct Piece {
     /// So many pictures of the film it is long.
     film: usize,
-    /// So many the AI gets: also the next one, and one more if that makes them even.
+    /// So many the AI gets: also the next one, and more until what it makes of them is a whole number.
     given: usize,
     /// So many of those that come out belong to it.
     kept: usize,
@@ -246,9 +246,10 @@ impl Piece {
         let left = steps.checked_sub(from).filter(|left| *left > 0)?;
         let film = left.min(Self::LONG);
         let kept = (film as f64 * times).floor() as usize;
+        let whole = if (times * 2.0).fract() == 0.0 { 2 } else { 4 };
         Some(Self {
             film,
-            given: (film + 1).next_multiple_of(2),
+            given: (film + 1).next_multiple_of(whole),
             // The very last picture has nothing to go to, but it is there.
             kept: kept + usize::from(left == film && !around),
         })
@@ -628,13 +629,13 @@ impl Job {
                     }
                     let rgb = writer.colors.rgb(&picture.map_readable()?);
                     save(&rgb, size, &name(&given, have))?;
-                    if have < 2 {
+                    if have < 4 {
                         fs::hard_link(name(&given, have), name(&start, have))?;
                     }
                 } else {
-                    // After the last one comes the first one again. Or nothing, then this one only makes them even.
+                    // After the last one comes the first one again. Or nothing, then these only fill it up.
                     let again = match around {
-                        true => name(&start, have - film.len()),
+                        true => name(&start, (have - film.len()) % film.len()),
                         false => name(&given, film.len() - 1),
                     };
                     fs::hard_link(again, name(&given, have))?;
@@ -909,7 +910,8 @@ mod tests {
         assert_eq!(times(24.0, 180.0), 7.5);
         assert_eq!(times(24.0, 179.98), 7.5); // what screens really have
         assert_eq!(times(23.976, 180.0), 7.5);
-        assert_eq!(times(25.0, 144.0), 5.5);
+        assert_eq!(times(25.0, 144.0), 5.75);
+        assert_eq!(times(48.0, 180.0), 3.75);
         assert_eq!(times(60.0, 180.0), 3.0);
         assert_eq!(times(60.0, 60.0), 1.0);
         assert_eq!(times(120.0, 60.0), 0.5);
@@ -926,6 +928,10 @@ mod tests {
             (24, 5.5),
             (2, 2.0),
             (3, 7.5),
+            (384, 3.75),
+            (25, 3.75),
+            (3, 2.25),
+            (2, 3.75),
         ] {
             for around in [true, false] {
                 let (mut made, mut from) = (0, 0);
