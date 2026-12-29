@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Plays one video on one screen, on the graphics card. Only between NVIDIA's decoder and OpenGL ES, which GStreamer
-//! picks, the pictures go through the normal memory. Desktop OpenGL avoids that, but takes more of the processor.
+//! Plays one video on one screen, on the graphics card. The pictures never leave it, see [`display`].
 
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_int, c_uint, c_void},
     fs::File,
     io::{BufReader, Write},
     os::unix::net::UnixStream,
@@ -318,8 +317,56 @@ pub fn decode_with(processor: bool, ranks: &mut Vec<(gst::ElementFactory, gst::R
 /// # Safety
 /// It and everything that uses it have to be gone before the connection.
 pub unsafe fn display(desktop: &Connection) -> Result<GLDisplayWayland> {
-    unsafe { GLDisplayWayland::with_display(desktop.backend().display_ptr() as usize) }
-        .context("GStreamer can't use this desktop")
+    let display =
+        unsafe { GLDisplayWayland::with_display(desktop.backend().display_ptr() as usize) }
+            .context("GStreamer can't use this desktop")?;
+    // Left alone, GStreamer takes OpenGL ES. NVIDIA's decoder can't draw into that, and every picture would go to the normal
+    // memory and back.
+    if gst::ElementFactory::find("nvh264dec").is_some() {
+        display.filter_gl_api(gst_gl::GLAPI::OPENGL3);
+    }
+    Ok(display)
+}
+
+/// NVIDIA's driver waits for the graphics card by asking it again and again, which took more of the processor than
+/// everything else together. This lets it sleep instead. Without NVIDIA there is no such context, and nothing to do.
+fn let_it_sleep(pipeline: &gst::Pipeline) {
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, how: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const NOW: c_int = 2; // RTLD_NOW
+    const BLOCKING_SYNC: c_uint = 4; // CU_CTX_SCHED_BLOCKING_SYNC
+    let context = pipeline.context("gst.cuda.context");
+    let Some(context) = context.and_then(|context| {
+        let context = context
+            .structure()
+            .get::<gst::glib::Object>("gst.cuda.context");
+        context.ok()
+    }) else {
+        return;
+    };
+    // SAFETY: both libraries are there already, because the context comes from them, and these are their functions.
+    unsafe {
+        let gst = dlopen(c"libgstcuda-1.0.so.0".as_ptr(), NOW);
+        let cuda = dlopen(c"libcuda.so.1".as_ptr(), NOW);
+        if gst.is_null() || cuda.is_null() {
+            return;
+        }
+        let push = dlsym(gst, c"gst_cuda_context_push".as_ptr());
+        let pop = dlsym(gst, c"gst_cuda_context_pop".as_ptr());
+        let set = dlsym(cuda, c"cuCtxSetFlags".as_ptr()); // since CUDA 12.1
+        if push.is_null() || pop.is_null() || set.is_null() {
+            return;
+        }
+        let push: extern "C" fn(*mut c_void) -> c_int = std::mem::transmute(push);
+        let pop: extern "C" fn(*mut c_void) -> c_int = std::mem::transmute(pop);
+        let set: extern "C" fn(c_uint) -> c_int = std::mem::transmute(set);
+        if push(context.as_ptr().cast()) != 0 {
+            set(BLOCKING_SYNC); // if that fails, it is as before
+            pop(std::ptr::null_mut());
+        }
+    }
 }
 
 /// Don't wait until the screen wants the next picture. One that sleeps or is gone never does, and stopping the player
@@ -481,6 +528,7 @@ impl Film {
             gst::BusSyncReply::Pass
         });
         wait_for_picture(&film.pipeline, &bus)?;
+        let_it_sleep(&film.pipeline);
         let context = (sink.property::<Option<gst_gl::GLContext>>("context"))
             .context("The video is not drawn with OpenGL")?;
         never_wait(&context)?;

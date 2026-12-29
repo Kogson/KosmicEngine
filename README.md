@@ -12,8 +12,8 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
 - **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
-  wallpaper pauses. It can also pause for maximized windows and on battery, show fewer pictures a second, or draw in a
-  lower resolution. A picture without effects costs nothing.
+  wallpaper pauses and leaves the graphics card's memory to it. It can also pause for maximized windows and on battery,
+  show fewer pictures a second, or draw in a lower resolution. A picture without effects costs nothing.
 - **It goes on behind the lock screen.** For the login screen, see below.
 - **There right after you log in,** with its look: until the video plays, you see the picture it starts with.
 - **Your own wallpaper comes back** when you switch it off or remove it.

@@ -30,6 +30,8 @@ use screen::Screen;
 
 /// The last change of a look is so long ago when COSMIC gets a picture with it. Someone may still move a slider.
 const STILL_AFTER: Duration = Duration::from_secs(1);
+/// A window is fullscreen for so long when it gets the graphics card's memory that the wallpaper has.
+const LET_GO_AFTER: Duration = Duration::from_secs(10);
 const POWER: &str = "/sys/class/power_supply";
 /// The same wallpaper with another look
 const QUICK_FADE: Duration = Duration::from_millis(200);
@@ -304,6 +306,7 @@ fn serve() -> Result<()> {
     let mut shown: Option<Wallpaper> = None;
     let mut paused = None; // not known for new players
     let mut below = Below::default();
+    let mut fullscreen_since = None;
     loop {
         if !settings.on || settings.list.is_empty() {
             if shown.take().is_some() || before.exists() {
@@ -354,6 +357,34 @@ fn serve() -> Result<()> {
             stage.players.iter().for_each(|player| player.pause(pause));
         }
         let awake = start.elapsed();
+        // shortcut: with more screens the others still show it, so there it only pauses.
+        let mut let_go = None;
+        if !(fullscreen && graphics.pause_fullscreen) {
+            fullscreen_since = None;
+        } else if stage.players.len() == 1 {
+            let since = *fullscreen_since.get_or_insert(awake);
+            let left = (since + LET_GO_AFTER).saturating_sub(awake);
+            if left.is_zero() {
+                stage.players.clear();
+                give_back();
+            } else {
+                let_go = Some(left);
+            }
+        }
+        if fullscreen_since.is_none()
+            && stage.players.is_empty()
+            && let Some(now) = shown.as_ref().filter(|now| now.needs_player())
+            && stage
+                .screen
+                .surfaces()
+                .is_ok_and(|screens| !screens.is_empty())
+        {
+            // Like after logging in: COSMIC's picture starts to move.
+            let new = stage.start(now, None)?;
+            stage.fade_to(new, QUICK_FADE)?;
+            paused = None;
+            continue;
+        }
         let on = settings.on && !settings.list.is_empty();
         if on && clock.due(awake, fullscreen) {
             // What did not work may work now, for example after the PC slept.
@@ -374,6 +405,9 @@ fn serve() -> Result<()> {
                 Ok(None) => {}
                 Err(err) => eprintln!("COSMIC's picture stays as it was: {err:#}"),
             }
+        }
+        if let Some(left) = let_go {
+            time = Some(time.map_or(left, |time| time.min(left)));
         }
         if on && settings.graphics.pause_battery {
             time = Some(time.map_or(LOOK_AT_BATTERY, |time| time.min(LOOK_AT_BATTERY)));
