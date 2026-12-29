@@ -29,7 +29,7 @@ is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengi
 is "with an icon" "$(cd "$share/icons/hicolor/scalable/apps" && ls)" "io.github.kogson.KosmicEngine.svg"
 is "the entry starts it" "$(sed -n 's/^Exec=//p' "$share/applications/io.github.kogson.KosmicEngine.desktop")" "$app/kosmicengine-settings"
 is "the service starts too" "$(sed -n 's/^ExecStart=//p' "$units/kosmicengine.service")" "$app/kosmicengine"
-is "as soon as the desktop is there" "$(grep -c '^systemctl --user enable --now kosmicengine.path$' "$HOME/log")$(grep -c '^PathExistsGlob=%t/wayland-' "$units/kosmicengine.path")" "11"
+is "as soon as the desktop is there" "$(grep -c '^systemctl --user enable --now kosmicengine.path$' "$HOME/log")$(grep -c '^PathChanged=%t/wayland-1' "$units/kosmicengine.path")" "11"
 systemd-analyze --user verify "$units/kosmicengine.path" 2>&1 | grep kosmicengine.path && { echo "systemd does not like the path"; exit 1; }
 is "now and after every login" "$(grep -c '^systemctl --user \(enable\|restart\) kosmicengine$' "$HOME/log")" "2"
 for desktop in COSMIC pop:GNOME; do

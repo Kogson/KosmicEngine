@@ -3,7 +3,9 @@ Description=Starts KosmicEngine as soon as the desktop is there
 # graphical-session.target, which starts it too, comes a second later. Until then COSMIC's picture would stand still.
 
 [Path]
-PathExistsGlob=%t/wayland-*
+# COSMIC makes a new one at every login. Not PathExists: after logging out the old one is still there, and nobody answers.
+PathChanged=%t/wayland-0
+PathChanged=%t/wayland-1
 
 [Install]
 WantedBy=default.target
