@@ -90,8 +90,10 @@ rm ubuntu.zip
 Open KosmicEngine again, and every video has a "Make smoother" button. When the copy is ready, a message tells you how many
 frames a second it has now. Then there is a switch to go back to the original, and a trash can that deletes the copy.
 
-"Create loop" below it makes a copy as well, in about 2 to 3 minutes on the same card. If you want both, make the video
-smoother first: a loop belongs to the version it was made of.
+"Create loop" below it makes a copy as well. It tries dozens of ways from the end to the start, sometimes without the first
+or last moment of the video, and keeps the one that you see least. That takes 5 to 15 minutes for a short video on the same
+card, and about half an hour for a minute of 4K. If you want both, make the video smoother first: a loop belongs to the
+version it was made of.
 
 To remove the AI, delete that `rife` folder. The copies you made stay.
 
