@@ -264,6 +264,8 @@ pub enum Message {
     Add,
     Picked(Vec<PathBuf>),
     Added(Result<Wallpaper, String>),
+    /// What a trash can wants to do, until someone says yes, or nothing anymore
+    Ask(Option<Box<Message>>),
     Remove(String),
     Show(String),
     /// Whether this one is ever shown
@@ -282,8 +284,8 @@ pub enum Message {
     StopMaking,
     /// Shows the copy, or the original again
     Smooth(bool),
-    /// Deletes the copy with more pictures a second.
-    RemoveSmooth,
+    /// Deletes the copy with more pictures a second of this wallpaper.
+    RemoveSmooth(String),
     /// The settings on the disk did, which the service changes too.
     Changed,
     Problem(String),
@@ -306,6 +308,8 @@ pub struct Page {
     /// Whether the login screen has the wallpaper, and `None` while that changes
     login: Option<bool>,
     problem: Option<String>,
+    /// See `Message::Ask`. The wallpapers go on taking turns meanwhile.
+    asking: Option<Message>,
 }
 
 impl Default for Page {
@@ -334,6 +338,7 @@ impl Page {
             save_pending: false,
             login: Some(login::is_set_up()),
             problem,
+            asking: None,
         }
     }
 
@@ -368,6 +373,27 @@ impl Page {
                 change(wallpaper);
             }
         });
+    }
+
+    fn wallpaper(&self, id: &str) -> Option<&Wallpaper> {
+        self.settings
+            .list
+            .iter()
+            .find(|wallpaper| wallpaper.id == id)
+    }
+
+    /// Its copy with more pictures a second, or the original
+    fn play_smooth(&mut self, id: &str, smooth: bool) {
+        if let Some(wallpaper) = self.wallpaper(id)
+            && let Some(file) = (if smooth {
+                Some(wallpaper.smooth())
+            } else {
+                wallpaper.original()
+            })
+            && let Some(file) = file.to_str().map(String::from)
+        {
+            self.change_wallpaper(id.into(), move |wallpaper| wallpaper.file.clone_from(&file));
+        }
     }
 
     /// Takes over what is on the disk, apart from what will be saved in a moment.
@@ -558,27 +584,20 @@ impl Page {
                 self.save("making", None::<Making>);
             }
             Message::Smooth(smooth) => {
-                if let Some(shown) = self.settings.shown()
-                    && let Some(file) = (if smooth {
-                        Some(shown.smooth())
-                    } else {
-                        shown.original()
-                    })
-                    && let Some(file) = file.to_str().map(String::from)
-                {
-                    let id = shown.id.clone();
-                    self.change_wallpaper(id, move |wallpaper| wallpaper.file.clone_from(&file));
+                if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
+                    self.play_smooth(&id, smooth);
                 }
             }
-            Message::RemoveSmooth => {
-                let _ = self.act_on(Message::Smooth(false)); // first, so nobody plays a file that is gone
+            Message::RemoveSmooth(id) => {
+                self.asking = None;
                 self.problem = None;
-                match self.settings.shown() {
-                    Some(shown) if shown.is_smooth() => {
+                self.play_smooth(&id, false); // first, so nobody plays a file that is gone
+                match self.wallpaper(&id) {
+                    Some(wallpaper) if wallpaper.is_smooth() => {
                         self.problem = Some("The copy stays, because the original is gone".into());
                     }
-                    Some(shown) => {
-                        let copy = shown.smooth();
+                    Some(wallpaper) => {
+                        let copy = wallpaper.smooth();
                         self.later(|_| {
                             fs::remove_file(copy)
                                 .map_err(|err| format!("The copy can't be deleted: {err}"))
@@ -608,7 +627,9 @@ impl Page {
                 }
                 return self.add_next();
             }
+            Message::Ask(what) => self.asking = what.map(|what| *what),
             Message::Remove(id) => {
+                self.asking = None;
                 let gone = id.clone();
                 self.change_list(move |list| list.retain(|wallpaper| wallpaper.id != gone));
                 self.later(move |_| {
@@ -896,14 +917,14 @@ mod tests {
             file: copy.to_str().unwrap().into(),
             ..Wallpaper::default()
         })));
-        page.act(Message::RemoveSmooth);
+        page.act(Message::RemoveSmooth(String::new()));
         assert_eq!(Path::new(&page.settings.list[0].file), original);
         assert!(original.exists() && !copy.exists());
         assert_eq!(page.problem, None);
         // Without the original it is the only one there is.
         fs::rename(&original, &copy).unwrap();
         page.act(Message::Smooth(true));
-        page.act(Message::RemoveSmooth);
+        page.act(Message::RemoveSmooth(String::new()));
         assert!(copy.exists() && page.settings.list[0].is_smooth());
         assert!(page.problem.is_some());
         // It stays as well if the list can't be saved, because that still has it.
@@ -912,10 +933,45 @@ mod tests {
         let allow = |mode| fs::set_permissions(settings, fs::Permissions::from_mode(mode)).unwrap();
         allow(0o555);
         let mut page = window(&test.0);
-        page.act(Message::RemoveSmooth);
+        page.act(Message::RemoveSmooth(String::new()));
         allow(0o755);
         assert!(copy.exists() && page.settings.list[0].is_smooth());
         assert!(page.problem.unwrap().contains("could not be saved"));
+    }
+
+    #[test]
+    fn a_trash_can_asks_and_means_the_one_it_was_clicked_for() {
+        let test = Test::new("trash", "");
+        let mut page = window(&test.0);
+        for id in ["one", "two"] {
+            let folder = test.0.join("wallpapers").join(id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("wallpaper.webm"), "").unwrap();
+            fs::write(folder.join("smooth.mp4"), "").unwrap();
+            page.act(Message::Added(Ok(Wallpaper {
+                id: id.into(),
+                file: folder.join("smooth.mp4").to_str().unwrap().into(),
+                ..Wallpaper::default()
+            })));
+        }
+        let copy = |id: &str| test.0.join("wallpapers").join(id).join("smooth.mp4");
+        let ask = |message| Message::Ask(Some(Box::new(message)));
+        page.act(ask(Message::RemoveSmooth("one".into())));
+        assert!(copy("one").exists());
+        page.act(Message::Show("two".into())); // the service shows the next one meanwhile
+        let yes = page.asking.clone().unwrap();
+        page.act(yes);
+        assert!(!copy("one").exists() && copy("two").exists());
+        assert!(!page.settings.list[0].is_smooth() && page.settings.list[1].is_smooth());
+        assert!(page.asking.is_none());
+        page.act(ask(Message::Remove("one".into())));
+        assert_eq!(ids(&page), ["one", "two"]);
+        page.act(Message::Ask(None));
+        assert!(page.asking.is_none());
+        page.act(ask(Message::Remove("one".into())));
+        page.act(Message::Remove("one".into()));
+        assert_eq!(ids(&page), ["two"]);
+        assert!(page.asking.is_none());
     }
 
     #[test]

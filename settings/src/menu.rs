@@ -101,8 +101,27 @@ impl Page {
         )
     }
 
+    /// In the place of the trash can. "Keep" is where that was, so a double click deletes nothing.
+    fn question(&self) -> Option<Element<'_, Message>> {
+        let yes = self.asking.clone()?;
+        let (what, id) = match &yes {
+            Message::Remove(id) => ("", id),
+            Message::RemoveSmooth(id) => ("the smoother copy of ", id),
+            _ => return None,
+        };
+        let text = format!("Delete {what}{}?", self.wallpaper(id)?.name);
+        let answers = widget::row::with_capacity(2)
+            .push(widget::button::destructive("Delete").on_press(yes))
+            .push(widget::button::standard("Keep").on_press(Message::Ask(None)))
+            .spacing(cosmic::theme::spacing().space_xxs);
+        Some(line(text, answers))
+    }
+
     /// More pictures a second for the one that is shown, drawn by an AI. Without the AI, only a copy that is there already.
     fn smoother(&self, shown: &Wallpaper) -> Option<Element<'_, Message>> {
+        if let (Some(Message::RemoveSmooth(_)), Some(question)) = (&self.asking, self.question()) {
+            return Some(question);
+        }
         let copy = shown.is_smooth() || shown.smooth().exists();
         if !shown.moving || !copy && !artist().exists() {
             return None;
@@ -114,16 +133,16 @@ impl Page {
                 .push_maybe(frames.map(widget::text::caption))
                 .width(Length::Fill);
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press(Message::RemoveSmooth);
+                .on_press(ask(Message::RemoveSmooth(shown.id.clone())));
             let on = widget::toggler(shown.is_smooth()).on_toggle(Message::Smooth);
             return Some(
                 widget::row::with_capacity(3)
                     .push(label)
-                    .push(hint(remove, "Delete the copy. The original stays"))
                     .push(hint(
                         on,
                         "With pictures in between that an AI drew. Switched off, the original is back",
                     ))
+                    .push(hint(remove, "Delete the copy. The original stays"))
                     .align_y(Alignment::Center)
                     .spacing(cosmic::theme::spacing().space_xxs)
                     .into(),
@@ -178,17 +197,23 @@ impl Page {
             .on_press_maybe(self.adding.is_empty().then_some(Message::Add));
         let remove = shown.map(|shown| {
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press(Message::Remove(shown.id.clone()));
+                .on_press(ask(Message::Remove(shown.id.clone())));
             hint(remove, "Remove this wallpaper")
         });
-        let head = widget::row::with_capacity(3)
+        let head: Element<_> = widget::row::with_capacity(3)
             .push(widget::text::heading(name).width(Length::Fill))
             .push(hint(add, "Add wallpapers"))
             .push_maybe(remove)
             .align_y(Alignment::Center)
-            .spacing(space.space_xxs);
+            .spacing(space.space_xxs)
+            .into();
+        let question = self.question();
+        let head = match self.asking {
+            Some(Message::Remove(_)) => question.unwrap_or(head),
+            _ => head,
+        };
         if list.is_empty() {
-            return head.into();
+            return head;
         }
         let pictures = list.iter().map(|wallpaper| {
             let small = kosmicengine::folder().join(&wallpaper.id).join("small.jpg");
@@ -226,7 +251,7 @@ impl Page {
             .extend(pictures)
             .spacing(space.space_xxs)
             .width(Length::Fill);
-        rows(vec![head.into(), pictures.into()])
+        rows(vec![head, pictures.into()])
     }
 }
 
@@ -486,6 +511,10 @@ fn card(options: Element<'_, Message>) -> Element<'_, Message> {
         .padding([space.space_xxs, space.space_s])
         .width(Length::Fill)
         .into()
+}
+
+fn ask(what: Message) -> Message {
+    Message::Ask(Some(Box::new(what)))
 }
 
 /// As high as an option
