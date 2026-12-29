@@ -66,8 +66,9 @@ mv ubuntu ~/.local/share/kosmicengine/rife
 rm ubuntu.zip
 ```
 
-Open KosmicEngine again, and every video has a "Make smoother" button. To remove the AI, delete that `rife` folder. The
-copies you made stay.
+Open KosmicEngine again, and every video has a "Make smoother" button. The switch goes back
+to the original, the trash can next to it deletes the copy. To remove the AI, delete that `rife` folder. The copies you
+made stay.
 
 ## Remove
 

@@ -410,6 +410,7 @@ struct Job {
     bell: UnixStream,
     /// From 0 to 1
     done: f64,
+    frames: Option<(f32, f32)>,
     /// For how long already, without pauses
     worked: Duration,
     /// Until when that is counted
@@ -434,6 +435,7 @@ pub fn make(id: &str) -> Result<()> {
         screen: Screen::new()?,
         bell,
         done: 0.0,
+        frames: None,
         worked: Duration::ZERO,
         last: Instant::now(),
         told: None,
@@ -459,6 +461,7 @@ impl Job {
             done: (self.done * 100.0).floor() as f32 / 100.0,
             left: (self.worked > Duration::from_secs(20) && left.is_finite())
                 .then_some(left.ceil() as u32),
+            frames: self.frames,
             process: std::process::id(),
             problem,
         };
@@ -538,6 +541,8 @@ impl Job {
             times > 1.0,
             "It already has as many pictures a second as your screen can show"
         );
+        let frames = (rate as f32, (rate * times) as f32);
+        self.frames = Some(frames);
         let around = seamless(&file)?;
         println!(
             "{}: {} real pictures, {rate:.2} a second, now {:.2}, {} x {}{}",
@@ -580,7 +585,15 @@ impl Job {
             .to_str()
             .context("Its folder has a strange name")?
             .into();
+        wallpaper.frames = Some(frames);
+        let name = wallpaper.name.clone();
         self.config.set("list", list)?;
+        // Without that program there is no message, but the window tells it too.
+        let _ = Command::new("notify-send")
+            .args(["--app-name=KosmicEngine", "--icon=video-x-generic", "--"])
+            .arg(format!("{name} is smoother now"))
+            .arg(kosmicengine::frames(frames))
+            .status();
         Ok(Ok(()))
     }
 

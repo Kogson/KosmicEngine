@@ -43,6 +43,8 @@ pub struct Making {
     pub done: f32,
     /// How many minutes it still takes, once that is known
     pub left: Option<u32>,
+    /// See `Wallpaper`, once that is known
+    pub frames: Option<(f32, f32)>,
     /// The number of the program that does it
     pub process: u32,
     pub problem: Option<String>,
@@ -244,6 +246,13 @@ pub struct Wallpaper {
     /// It stays in the list, but it is never shown.
     #[serde(default)]
     pub disabled: bool,
+    /// How many pictures a second were really filmed, and how many the smoother copy has
+    #[serde(default)]
+    pub frames: Option<(f32, f32)>,
+}
+
+pub fn frames((from, to): (f32, f32)) -> String {
+    format!("{from:.0} → {to:.0} frames a second")
 }
 
 impl Wallpaper {
@@ -501,6 +510,12 @@ mod tests {
         assert_eq!(next(&["red"], "").as_deref(), Some("red"));
         assert_eq!(next(&["red"], "red"), None);
         assert_eq!(next(&[], "red"), None);
+    }
+
+    #[test]
+    fn tells_how_many_frames_there_are() {
+        // films in America run a thousandth slower
+        assert_eq!(frames((23.976, 179.82)), "24 → 180 frames a second");
     }
 
     #[test]

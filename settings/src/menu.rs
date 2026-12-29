@@ -108,11 +108,26 @@ impl Page {
             return None;
         }
         if copy {
+            let frames = shown.frames.map(kosmicengine::frames);
+            let label = widget::column::with_capacity(2)
+                .push(widget::text::body("Smoother copy"))
+                .push_maybe(frames.map(widget::text::caption))
+                .width(Length::Fill);
+            let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
+                .on_press(Message::RemoveSmooth);
             let on = widget::toggler(shown.is_smooth()).on_toggle(Message::Smooth);
-            return Some(hint(
-                option("Smoother copy", on),
-                "With pictures in between that an AI drew. Switched off, the original is back",
-            ));
+            return Some(
+                widget::row::with_capacity(3)
+                    .push(label)
+                    .push(hint(remove, "Delete the copy. The original stays"))
+                    .push(hint(
+                        on,
+                        "With pictures in between that an AI drew. Switched off, the original is back",
+                    ))
+                    .align_y(Alignment::Center)
+                    .spacing(cosmic::theme::spacing().space_xxs)
+                    .into(),
+            );
         }
         let making = self.settings.making.as_ref();
         let ours = making.filter(|making| making.id == shown.id);
@@ -124,22 +139,26 @@ impl Page {
         // Until it says something itself, it is still starting.
         let goes_on = making.is_some_and(|making| making.process == 0 || making.goes_on());
         if let Some(making) = ours.filter(|_| goes_on) {
-            let left = match making.left {
+            let mut text = String::from("Making it smoother");
+            if let Some(frames) = making.frames {
+                text += &format!(", {}", kosmicengine::frames(frames));
+            }
+            text += &match making.left {
                 None => String::new(),
                 Some(0..=90) => format!(", {} min left", making.left.unwrap_or_default().max(1)),
                 Some(minutes) => format!(", {:.1} h left", minutes as f32 / 60.0),
             };
-            let text = format!("Making it smoother… {}{left}", percent(making.done));
             let stop = widget::button::text("Stop").on_press(Message::StopMaking);
+            let bar = widget::determinate_linear(making.done).width(Length::Fill);
             return Some(hint(
-                line(text, stop),
+                rows(vec![line(text, stop), bar.into()]),
                 "You can close this window. It waits while something is fullscreen",
             ));
         }
         let make = widget::button::text("Make smoother")
             .on_press_maybe((!goes_on).then(|| Message::MakeSmoother(shown.id.clone())));
         Some(hint(
-            line("More pictures a second".into(), make),
+            line("More frames a second".into(), make),
             "An AI draws the ones in between, as many as your screen can show. That takes minutes to hours, but only once",
         ))
     }

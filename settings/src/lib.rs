@@ -103,6 +103,7 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
         light: false,
         look,
         disabled: false,
+        frames: None,
     })
 }
 
@@ -243,6 +244,8 @@ pub enum Message {
     StopMaking,
     /// Shows the copy, or the original again
     Smooth(bool),
+    /// Deletes the copy with more pictures a second.
+    RemoveSmooth,
     /// The settings on the disk, which the service changes too
     Settings(Settings),
     Problem(String),
@@ -468,6 +471,17 @@ impl Page {
                     shown.file = file.into();
                     self.save_list();
                 }
+            }
+            Message::RemoveSmooth => {
+                let _ = self.update(Message::Smooth(false)); // first, so nobody plays a file that is gone
+                self.problem = match self.settings.shown() {
+                    Some(shown) if shown.is_smooth() => {
+                        Some("The copy stays, because the original is gone".into())
+                    }
+                    Some(shown) => (fs::remove_file(shown.smooth()).err())
+                        .map(|err| format!("The copy can't be deleted: {err}")),
+                    None => None,
+                };
             }
             Message::Add => {
                 self.problem = None;
@@ -724,6 +738,28 @@ mod tests {
         let _ = page.update(Message::Smooth(true));
         assert_eq!(file(&page), folder.join("smooth.mp4"));
         assert_eq!(page.settings.list[0].file, "");
+    }
+
+    #[test]
+    fn the_smooth_copy_can_be_deleted() {
+        let test = Test::new("delete-smooth", "");
+        let folder = test.0.join("wallpapers/one");
+        let (original, copy) = (folder.join("wallpaper.webm"), folder.join("smooth.mp4"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&original, "").unwrap();
+        fs::write(&copy, "").unwrap();
+        let mut page = page(&["one"]);
+        page.settings.list[0].file = copy.to_str().unwrap().into();
+        let _ = page.update(Message::RemoveSmooth);
+        assert_eq!(Path::new(&page.settings.list[0].file), original);
+        assert!(original.exists() && !copy.exists());
+        assert_eq!(page.problem, None);
+        // Without the original it is the only one there is.
+        fs::rename(&original, &copy).unwrap();
+        page.settings.list[0].file = copy.to_str().unwrap().into();
+        let _ = page.update(Message::RemoveSmooth);
+        assert!(copy.exists() && page.settings.list[0].is_smooth());
+        assert!(page.problem.is_some());
     }
 
     #[test]
