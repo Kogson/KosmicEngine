@@ -227,6 +227,8 @@ pub enum Message {
     Added(Result<Wallpaper, String>),
     Remove(String),
     Show(String),
+    /// All of them, by their ids
+    Order(Vec<String>),
     /// The wallpaper that is shown looks like this now.
     Look(Look),
     /// All of them get the look of the one that is shown.
@@ -386,6 +388,19 @@ impl Page {
             Message::Show(id) => {
                 self.settings.current.clone_from(&id);
                 self.save("current", id);
+            }
+            Message::Order(ids) => {
+                // Without a choice the first one is shown. This comes before the list, or the service shows the new first one.
+                if let Some(shown) = self.settings.shown().map(|shown| shown.id.clone())
+                    && shown != self.settings.current
+                {
+                    let _ = self.update(Message::Show(shown));
+                }
+                self.read_list();
+                let place = |id: &String| ids.iter().position(|other| other == id);
+                // One that another window just added stays at the end.
+                (self.settings.list).sort_by_key(|w| place(&w.id).unwrap_or(usize::MAX));
+                self.save_list();
             }
             Message::Look(look) => {
                 if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
@@ -587,6 +602,23 @@ mod tests {
         follow(&mut two);
         assert_eq!(ids(&two), ["test-2"]);
         assert_eq!(ids(&window(&test.0)), ["test-2"]);
+    }
+
+    #[test]
+    fn wallpapers_can_be_dragged_into_another_order() {
+        let test = Test::new("order", "");
+        let mut one = window(&test.0);
+        for id in ["sea", "sky", "sun"] {
+            let _ = one.update(wallpaper(id));
+        }
+        let mut two = window(&test.0);
+        let _ = two.update(wallpaper("moon")); // the first window does not know it yet
+        let order = ["sun", "sea", "sky"].map(String::from);
+        let _ = one.update(Message::Order(order.into()));
+        assert_eq!(ids(&one), ["sun", "sea", "sky", "moon"]);
+        assert_eq!(ids(&window(&test.0)), ids(&one));
+        // Without a choice the first one is shown, and that would be another one now.
+        assert_eq!(window(&test.0).settings.shown().unwrap().id, "sea");
     }
 
     #[test]

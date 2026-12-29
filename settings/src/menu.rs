@@ -172,24 +172,19 @@ impl Page {
         }
         let pictures = list.iter().map(|wallpaper| {
             let small = kosmicengine::folder().join(&wallpaper.id).join("small.jpg");
-            widget::button::image(small)
+            let picture = widget::button::image(small)
                 .name(wallpaper.name.as_str())
                 .width(Length::Fixed(112.0))
                 .height(Length::Fixed(63.0))
                 .selected(shown.is_some_and(|shown| shown.id == wallpaper.id))
-                .on_press(Message::Show(wallpaper.id.clone()))
-                .into()
+                .on_press(Message::Show(wallpaper.id.clone()));
+            (wallpaper.id.clone(), picture.into())
         });
-        let pictures = widget::row::with_children(pictures)
+        let pictures = widget::reorderable_flex_row(Message::Order)
+            .extend(pictures)
             .spacing(space.space_xxs)
-            // room for the scrollbar
-            .padding([0, 0, space.space_xs, 0]);
-        rows(vec![
-            head.into(),
-            widget::scrollable::horizontal(pictures)
-                .width(Length::Fill)
-                .into(),
-        ])
+            .width(Length::Fill);
+        rows(vec![head.into(), pictures.into()])
     }
 }
 
