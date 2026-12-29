@@ -11,12 +11,13 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 use cosmic::{
     app::Task,
-    cosmic_config::{self, ConfigGet, ConfigSet, CosmicConfigEntry},
+    cosmic_config::{self, Config, ConfigGet, ConfigSet, CosmicConfigEntry},
     dialog::file_chooser::{self, FileFilter},
     iced::Subscription,
 };
@@ -176,6 +177,10 @@ fn remove(id: &str, folder: &Path) -> io::Result<()> {
     }
 }
 
+fn not_saved(err: cosmic_config::Error) -> String {
+    format!("Your changes could not be saved: {err}")
+}
+
 /// Runs work that takes a while next to the window, so the window stays quick.
 fn beside<T: Send + 'static>(
     work: impl FnOnce(&Places) -> Result<T, String> + Send + 'static,
@@ -216,6 +221,38 @@ async fn pick() -> Message {
     }
 }
 
+type Job = Box<dyn FnOnce(&Config) -> Result<(), String> + Send>;
+
+/// What has to wait for the disk. That can take seconds, and the window must not stand still meanwhile.
+#[derive(Clone, Default)]
+struct Unsaved {
+    /// The oldest one comes first.
+    jobs: Arc<Mutex<VecDeque<Job>>>,
+    /// Held by who works on them
+    busy: Arc<Mutex<()>>,
+}
+
+impl Unsaved {
+    fn is_empty(&self) -> bool {
+        self.jobs.lock().unwrap().is_empty()
+    }
+
+    /// Until nothing is left, also of what someone else is working on. After a problem the rest is dropped: files must not
+    /// be deleted while the list on the disk still has them.
+    fn work(&self, config: &Config) -> Result<(), String> {
+        let _busy = self.busy.lock().unwrap();
+        loop {
+            let Some(job) = self.jobs.lock().unwrap().pop_front() else {
+                return Ok(());
+            };
+            if let Err(problem) = job(config) {
+                self.jobs.lock().unwrap().clear();
+                return Err(problem);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     On(bool),
@@ -239,6 +276,7 @@ pub enum Message {
     LookForAll,
     Graphics(Graphics),
     Save,
+    Saved(Result<(), String>),
     /// Lets an AI make a copy with more pictures a second.
     MakeSmoother(String),
     StopMaking,
@@ -246,14 +284,17 @@ pub enum Message {
     Smooth(bool),
     /// Deletes the copy with more pictures a second.
     RemoveSmooth,
-    /// The settings on the disk, which the service changes too
-    Settings(Settings),
+    /// The settings on the disk did, which the service changes too.
+    Changed,
     Problem(String),
 }
 
 pub struct Page {
     /// `None` when the settings folder can't be used
-    config: Option<cosmic_config::Config>,
+    config: Option<Config>,
+    unsaved: Unsaved,
+    /// Someone works on it and says `Message::Saved` afterwards.
+    saving: bool,
     settings: Settings,
     /// Files that still have to be added. The first one is being worked on.
     adding: VecDeque<PathBuf>,
@@ -275,7 +316,7 @@ impl Default for Page {
 
 impl Page {
     pub fn new() -> Self {
-        let (config, problem) = match cosmic_config::Config::new(CONFIG, Settings::VERSION) {
+        let (config, problem) = match Config::new(CONFIG, Settings::VERSION) {
             Ok(config) => (Some(config), None),
             Err(err) => (None, Some(format!("Your settings can't be opened: {err}"))),
         };
@@ -284,6 +325,8 @@ impl Page {
         });
         Self {
             config,
+            unsaved: Unsaved::default(),
+            saving: false,
             settings,
             adding: VecDeque::new(),
             changed: Vec::new(),
@@ -294,33 +337,59 @@ impl Page {
         }
     }
 
-    /// Only this one setting, because the service changes the others.
-    fn save<T: serde::Serialize>(&mut self, key: &str, value: T) {
-        if let Some(config) = &self.config
-            && let Err(err) = config.set(key, value)
-        {
-            self.problem = Some(format!("Your changes could not be saved: {err}"));
+    fn later(&self, job: impl FnOnce(&Config) -> Result<(), String> + Send + 'static) {
+        if self.config.is_some() {
+            self.unsaved.jobs.lock().unwrap().push_back(Box::new(job));
         }
     }
 
-    /// Takes over the list on the disk, which another window may have changed. Only looks that are not saved yet stay.
-    fn read_list(&mut self) {
-        let Some(Ok(mut list)) = (self.config.as_ref()).map(|c| c.get::<Vec<Wallpaper>>("list"))
-        else {
+    /// Only this one setting, because the service changes the others.
+    fn save(&self, key: &'static str, value: impl serde::Serialize + Send + 'static) {
+        self.later(move |config| config.set(key, value).map_err(not_saved));
+    }
+
+    /// Changes the list here and the one on the disk, which another window or the service may have changed.
+    fn change_list(&mut self, change: impl Fn(&mut Vec<Wallpaper>) + Send + 'static) {
+        change(&mut self.settings.list);
+        let mine = self.settings.list.clone();
+        self.later(move |config| {
+            let list = config.get("list").map_or(mine, |mut list| {
+                change(&mut list);
+                list
+            });
+            config.set("list", list).map_err(not_saved)
+        });
+    }
+
+    fn change_wallpaper(&mut self, id: String, change: impl Fn(&mut Wallpaper) + Send + 'static) {
+        self.change_list(move |list| {
+            let mut list = list.iter_mut();
+            if let Some(wallpaper) = list.find(|wallpaper| wallpaper.id == id) {
+                change(wallpaper);
+            }
+        });
+    }
+
+    /// Takes over what is on the disk, apart from what will be saved in a moment.
+    fn read(&mut self) {
+        let Some(config) = &self.config else {
             return;
         };
-        for wallpaper in &mut list {
-            let mine = self.settings.list.iter().find(|w| w.id == wallpaper.id);
+        let new = Settings::get_entry(config).unwrap_or_else(|(_, settings)| settings);
+        let old = std::mem::replace(&mut self.settings, new);
+        // A broken one is not taken over.
+        if config.get::<Vec<Wallpaper>>("list").is_err() {
+            self.settings.list.clone_from(&old.list);
+        }
+        for wallpaper in &mut self.settings.list {
+            let mine = old.list.iter().find(|mine| mine.id == wallpaper.id);
             if let Some(mine) = mine.filter(|mine| self.changed.contains(&mine.id)) {
                 wallpaper.look = mine.look;
             }
         }
-        self.settings.list = list;
-    }
-
-    fn save_list(&mut self) {
-        self.save("list", self.settings.list.clone());
-        self.changed.clear();
+        if self.graphics_changed {
+            self.settings.graphics = old.graphics;
+        }
     }
 
     /// Saves at most every 50 ms, so dragging a slider stays smooth.
@@ -336,9 +405,20 @@ impl Page {
 
     fn save_changes(&mut self) {
         self.save_pending = false;
-        if !self.changed.is_empty() {
-            self.read_list();
-            self.save_list();
+        let changed = std::mem::take(&mut self.changed);
+        if !changed.is_empty() {
+            let mine = self.settings.list.iter();
+            let looks: Vec<_> = mine
+                .filter(|wallpaper| changed.contains(&wallpaper.id))
+                .map(|wallpaper| (wallpaper.id.clone(), wallpaper.look))
+                .collect();
+            self.change_list(move |list| {
+                for wallpaper in list {
+                    if let Some((_, look)) = looks.iter().find(|(id, _)| *id == wallpaper.id) {
+                        wallpaper.look = *look;
+                    }
+                }
+            });
         }
         if std::mem::take(&mut self.graphics_changed) {
             self.save("graphics", self.settings.graphics);
@@ -350,7 +430,7 @@ impl Page {
         if let Some(shown) = self.settings.shown().map(|shown| shown.id.clone())
             && shown != self.settings.current
         {
-            let _ = self.update(Message::Show(shown));
+            let _ = self.act_on(Message::Show(shown));
         }
     }
 
@@ -372,6 +452,22 @@ impl Page {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.act_on(message);
+        let Some(config) =
+            (self.config.clone()).filter(|_| !self.saving && !self.unsaved.is_empty())
+        else {
+            return task;
+        };
+        self.saving = true;
+        let unsaved = self.unsaved.clone();
+        let save = cosmic::task::future(async move {
+            let done = tokio::task::spawn_blocking(move || unsaved.work(&config)).await;
+            Message::Saved(done.unwrap_or_else(|err| Err(err.to_string())))
+        });
+        Task::batch([task, save])
+    }
+
+    fn act_on(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::On(on) => {
                 self.settings.on = on;
@@ -397,7 +493,7 @@ impl Page {
                 let settings = &self.settings;
                 let next = settings.shown().and_then(|shown| settings.after(&shown.id));
                 if let Some(next) = next.map(|next| next.id.clone()) {
-                    return self.update(Message::Show(next));
+                    return self.act_on(Message::Show(next));
                 }
             }
             Message::Show(id) => {
@@ -406,21 +502,16 @@ impl Page {
             }
             Message::Enable(id, on) => {
                 self.keep_shown(); // enabling the first one must not show it instead
-                self.read_list();
-                let mut list = self.settings.list.iter_mut();
-                if let Some(wallpaper) = list.find(|wallpaper| wallpaper.id == id) {
-                    wallpaper.disabled = !on;
-                }
-                self.save_list();
+                self.change_wallpaper(id, move |wallpaper| wallpaper.disabled = !on);
                 self.keep_shown();
             }
             Message::Order(ids) => {
                 self.keep_shown(); // before the list, or the service shows the new first one
-                self.read_list();
-                let place = |id: &String| ids.iter().position(|other| other == id);
-                // One that another window just added stays at the end.
-                (self.settings.list).sort_by_key(|w| place(&w.id).unwrap_or(usize::MAX));
-                self.save_list();
+                self.change_list(move |list| {
+                    let place = |id: &String| ids.iter().position(|other| other == id);
+                    // One that another window just added stays at the end.
+                    list.sort_by_key(|wallpaper| place(&wallpaper.id).unwrap_or(usize::MAX));
+                });
             }
             Message::Look(look) => {
                 if let Some(id) = self.settings.shown().map(|shown| shown.id.clone()) {
@@ -437,7 +528,17 @@ impl Page {
                 self.graphics_changed = true;
                 return self.save_soon();
             }
+            // While the disk is busy they would pile up. `Saved` goes on with them.
+            Message::Save if self.saving => self.save_pending = false,
             Message::Save => self.save_changes(),
+            Message::Saved(done) => {
+                self.saving = false;
+                if let Err(problem) = done {
+                    self.problem = Some(problem);
+                }
+                self.save_changes();
+                return self.act_on(Message::Changed);
+            }
             Message::MakeSmoother(id) => {
                 self.problem = None;
                 self.settings.making = Some(Making {
@@ -457,31 +558,34 @@ impl Page {
                 self.save("making", None::<Making>);
             }
             Message::Smooth(smooth) => {
-                self.read_list();
-                let current = self.settings.shown().map(|shown| shown.id.clone());
-                let mut list = self.settings.list.iter_mut();
-                if let Some(shown) = list.find(|wallpaper| Some(&wallpaper.id) == current.as_ref())
+                if let Some(shown) = self.settings.shown()
                     && let Some(file) = (if smooth {
                         Some(shown.smooth())
                     } else {
                         shown.original()
                     })
-                    && let Some(file) = file.to_str()
+                    && let Some(file) = file.to_str().map(String::from)
                 {
-                    shown.file = file.into();
-                    self.save_list();
+                    let id = shown.id.clone();
+                    self.change_wallpaper(id, move |wallpaper| wallpaper.file.clone_from(&file));
                 }
             }
             Message::RemoveSmooth => {
-                let _ = self.update(Message::Smooth(false)); // first, so nobody plays a file that is gone
-                self.problem = match self.settings.shown() {
+                let _ = self.act_on(Message::Smooth(false)); // first, so nobody plays a file that is gone
+                self.problem = None;
+                match self.settings.shown() {
                     Some(shown) if shown.is_smooth() => {
-                        Some("The copy stays, because the original is gone".into())
+                        self.problem = Some("The copy stays, because the original is gone".into());
                     }
-                    Some(shown) => (fs::remove_file(shown.smooth()).err())
-                        .map(|err| format!("The copy can't be deleted: {err}")),
-                    None => None,
-                };
+                    Some(shown) => {
+                        let copy = shown.smooth();
+                        self.later(|_| {
+                            fs::remove_file(copy)
+                                .map_err(|err| format!("The copy can't be deleted: {err}"))
+                        });
+                    }
+                    None => {}
+                }
             }
             Message::Add => {
                 self.problem = None;
@@ -498,35 +602,23 @@ impl Page {
                 self.adding.pop_front();
                 match added {
                     Ok(wallpaper) => {
-                        self.read_list();
-                        self.settings.list.push(wallpaper);
-                        self.save_list();
+                        self.change_list(move |list| list.push(wallpaper.clone()));
                     }
                     Err(problem) => self.problem = Some(problem),
                 }
                 return self.add_next();
             }
             Message::Remove(id) => {
-                self.read_list();
-                self.settings.list.retain(|wallpaper| wallpaper.id != id);
-                self.save_list();
-                if let Err(err) = remove(&id, &kosmicengine::folder()) {
-                    self.problem = Some(format!("The wallpaper can't be deleted: {err}"));
-                }
+                let gone = id.clone();
+                self.change_list(move |list| list.retain(|wallpaper| wallpaper.id != gone));
+                self.later(move |_| {
+                    remove(&id, &kosmicengine::folder())
+                        .map_err(|err| format!("The wallpaper can't be deleted: {err}"))
+                });
             }
-            Message::Settings(settings) => {
-                let list = std::mem::take(&mut self.settings.list);
-                let graphics = match self.graphics_changed {
-                    true => self.settings.graphics,
-                    false => settings.graphics,
-                };
-                self.settings = Settings {
-                    list,
-                    graphics,
-                    ..settings
-                };
-                self.read_list();
-            }
+            // What waits for the disk is newer than what is there. `Saved` comes back to it.
+            Message::Changed if self.saving || !self.unsaved.is_empty() => {}
+            Message::Changed => self.read(),
             Message::Problem(problem) => {
                 self.problem = Some(problem);
                 // What never started does not go on either.
@@ -538,12 +630,15 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Message> {
         cosmic_config::config_subscription(CONFIG, CONFIG.into(), Settings::VERSION)
-            .map(|update| Message::Settings(update.config))
+            .map(|_: cosmic_config::Update<Settings>| Message::Changed)
     }
 
     /// Call this before the window closes.
     pub fn close(&mut self) {
         self.save_changes();
+        if let Some(config) = &self.config {
+            let _ = self.unsaved.work(config); // there is no window anymore that could tell a problem
+        }
     }
 }
 
@@ -600,11 +695,19 @@ mod tests {
         }
     }
 
-    /// What happens when the settings on the disk changed.
-    fn follow(page: &mut Page) {
-        let settings = Settings::get_entry(page.config.as_ref().unwrap());
-        let settings = settings.unwrap_or_else(|(_, settings)| settings);
-        let _ = page.update(Message::Settings(settings));
+    impl Page {
+        /// With a disk that is quick. The one of `update` never gets ready.
+        fn act(&mut self, message: Message) {
+            let _ = self.update(message);
+            self.finish();
+        }
+
+        fn finish(&mut self) {
+            while self.saving {
+                let done = self.unsaved.work(self.config.as_ref().unwrap());
+                let _ = self.update(Message::Saved(done));
+            }
+        }
     }
 
     fn wallpaper(id: &str) -> Message {
@@ -625,12 +728,12 @@ mod tests {
     fn two_windows_keep_each_others_wallpapers() {
         let test = Test::new("two", "");
         let (mut one, mut two) = (window(&test.0), window(&test.0));
-        let _ = one.update(wallpaper("test-1"));
-        let _ = two.update(wallpaper("test-2")); // before it heard of the first one
+        one.act(wallpaper("test-1"));
+        two.act(wallpaper("test-2")); // before it heard of the first one
         assert_eq!(ids(&two), ["test-1", "test-2"]);
-        let _ = one.update(Message::Remove("test-1".into()));
+        one.act(Message::Remove("test-1".into()));
         assert_eq!(ids(&one), ["test-2"]);
-        follow(&mut two);
+        two.act(Message::Changed);
         assert_eq!(ids(&two), ["test-2"]);
         assert_eq!(ids(&window(&test.0)), ["test-2"]);
     }
@@ -640,12 +743,12 @@ mod tests {
         let test = Test::new("order", "");
         let mut one = window(&test.0);
         for id in ["sea", "sky", "sun"] {
-            let _ = one.update(wallpaper(id));
+            one.act(wallpaper(id));
         }
         let mut two = window(&test.0);
-        let _ = two.update(wallpaper("moon")); // the first window does not know it yet
+        two.act(wallpaper("moon")); // the first window does not know it yet
         let order = ["sun", "sea", "sky"].map(String::from);
-        let _ = one.update(Message::Order(order.into()));
+        one.act(Message::Order(order.into()));
         assert_eq!(ids(&one), ["sun", "sea", "sky", "moon"]);
         assert_eq!(ids(&window(&test.0)), ids(&one));
         // Without a choice the first one is shown, and that would be another one now.
@@ -657,23 +760,63 @@ mod tests {
         let test = Test::new("disabled", "");
         let mut page = window(&test.0);
         for id in ["sea", "sky", "sun"] {
-            let _ = page.update(wallpaper(id));
+            page.act(wallpaper(id));
         }
         let saved = || window(&test.0).settings;
-        let _ = page.update(Message::Enable("sky".into(), false));
+        page.act(Message::Enable("sky".into(), false));
         assert_eq!(ids(&page), ["sea", "sky", "sun"]);
         assert!(saved().list[1].disabled);
         assert_eq!(saved().shown().unwrap().id, "sea");
-        let _ = page.update(Message::Enable("sea".into(), false));
+        page.act(Message::Enable("sea".into(), false));
         assert_eq!(saved().shown().unwrap().id, "sun");
         // What is on the screen stays there.
-        let _ = page.update(Message::Enable("sea".into(), true));
+        page.act(Message::Enable("sea".into(), true));
         assert_eq!(saved().shown().unwrap().id, "sun");
-        let _ = page.update(Message::Enable("sea".into(), false));
-        let _ = page.update(Message::Enable("sun".into(), false));
+        page.act(Message::Enable("sea".into(), false));
+        page.act(Message::Enable("sun".into(), false));
         assert_eq!(saved().shown(), None);
-        let _ = page.update(Message::Enable("sky".into(), true));
+        page.act(Message::Enable("sky".into(), true));
         assert_eq!(saved().shown().unwrap().id, "sky");
+    }
+
+    #[test]
+    fn the_window_goes_on_while_the_disk_is_busy() {
+        let test = Test::new("busy", "");
+        let mut one = window(&test.0);
+        for id in ["sea", "sky", "sun"] {
+            one.act(wallpaper(id));
+        }
+        let mut two = window(&test.0);
+        let gray = Look {
+            saturation: 0.0,
+            ..Look::default()
+        };
+        let _ = one.update(Message::Enable("sun".into(), false));
+        let _ = one.update(Message::On(true));
+        let _ = one.update(Message::Look(gray));
+        let _ = one.update(Message::Save);
+        two.act(Message::Remove("sky".into()));
+        let _ = one.update(Message::Changed); // by the other window, and the disk does not know ours yet
+        assert!(one.settings.on && one.settings.list[2].disabled);
+        assert_eq!(one.settings.list[0].look, gray);
+        assert!(!window(&test.0).settings.on);
+        one.finish();
+        let saved = window(&test.0).settings;
+        assert_eq!(saved, one.settings);
+        assert!(saved.on && saved.list[1].disabled);
+        assert_eq!(saved.list[0].look, gray);
+        assert_eq!(ids(&one), ["sea", "sun"]);
+    }
+
+    #[test]
+    fn closing_saves_what_is_left() {
+        let test = Test::new("close", "");
+        let mut page = window(&test.0);
+        let _ = page.update(wallpaper("sea"));
+        let _ = page.update(Message::On(true));
+        page.close();
+        assert_eq!(window(&test.0).settings, page.settings);
+        assert_eq!(ids(&page), ["sea"]);
     }
 
     #[test]
@@ -684,16 +827,16 @@ mod tests {
             ..Look::default()
         };
         let mut one = window(&test.0);
-        let _ = one.update(wallpaper("test-1"));
-        let _ = one.update(wallpaper("test-2"));
+        one.act(wallpaper("test-1"));
+        one.act(wallpaper("test-2"));
         let mut two = window(&test.0);
-        let _ = one.update(Message::Look(blur)); // of the first one, because nothing was chosen yet
-        let _ = two.update(Message::Remove("test-2".into()));
-        follow(&mut one);
+        one.act(Message::Look(blur)); // of the first one, because nothing was chosen yet
+        two.act(Message::Remove("test-2".into()));
+        one.act(Message::Changed);
         assert_eq!(ids(&one), ["test-1"]);
         assert_eq!(one.settings.list[0].look, blur);
         one.close();
-        follow(&mut two);
+        two.act(Message::Changed);
         assert_eq!(two.settings.list[0].look, blur);
         assert_eq!(ids(&two), ["test-1"]);
     }
@@ -709,11 +852,11 @@ mod tests {
             let list = page.settings.list.iter();
             list.map(|w| w.look == gray).collect::<Vec<_>>()
         };
-        let _ = page.update(Message::Show("two".into()));
-        let _ = page.update(Message::Look(gray));
+        page.act(Message::Show("two".into()));
+        page.act(Message::Look(gray));
         assert_eq!(grays(&page), [false, true, false]);
         page.settings.list[2].look.loop_fade = 0.0;
-        let _ = page.update(Message::LookForAll);
+        page.act(Message::LookForAll);
         // Whether a video needs a loop fade has nothing to do with the others.
         assert_eq!(page.settings.list[2].look.loop_fade, 0.0);
         page.settings.list[2].look.loop_fade = gray.loop_fade;
@@ -732,10 +875,10 @@ mod tests {
         page.settings.list[1].file = folder.join("smooth.mp4").to_str().unwrap().into();
         page.settings.current = "one".into();
         let file = |page: &Page| PathBuf::from(&page.settings.list[1].file);
-        let _ = page.update(Message::Smooth(false));
+        page.act(Message::Smooth(false));
         assert_eq!(file(&page), folder.join("wallpaper.webm"));
         assert!(!page.settings.list[1].is_smooth());
-        let _ = page.update(Message::Smooth(true));
+        page.act(Message::Smooth(true));
         assert_eq!(file(&page), folder.join("smooth.mp4"));
         assert_eq!(page.settings.list[0].file, "");
     }
@@ -748,26 +891,39 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::write(&original, "").unwrap();
         fs::write(&copy, "").unwrap();
-        let mut page = page(&["one"]);
-        page.settings.list[0].file = copy.to_str().unwrap().into();
-        let _ = page.update(Message::RemoveSmooth);
+        let mut page = window(&test.0);
+        page.act(Message::Added(Ok(Wallpaper {
+            file: copy.to_str().unwrap().into(),
+            ..Wallpaper::default()
+        })));
+        page.act(Message::RemoveSmooth);
         assert_eq!(Path::new(&page.settings.list[0].file), original);
         assert!(original.exists() && !copy.exists());
         assert_eq!(page.problem, None);
         // Without the original it is the only one there is.
         fs::rename(&original, &copy).unwrap();
-        page.settings.list[0].file = copy.to_str().unwrap().into();
-        let _ = page.update(Message::RemoveSmooth);
+        page.act(Message::Smooth(true));
+        page.act(Message::RemoveSmooth);
         assert!(copy.exists() && page.settings.list[0].is_smooth());
         assert!(page.problem.is_some());
+        // It stays as well if the list can't be saved, because that still has it.
+        fs::write(&original, "").unwrap();
+        let settings = page.config.as_ref().unwrap().user_path().unwrap();
+        let allow = |mode| fs::set_permissions(settings, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        let mut page = window(&test.0);
+        page.act(Message::RemoveSmooth);
+        allow(0o755);
+        assert!(copy.exists() && page.settings.list[0].is_smooth());
+        assert!(page.problem.unwrap().contains("could not be saved"));
     }
 
     #[test]
     fn what_cant_start_is_not_shown_as_running() {
         let mut page = page(&["one"]);
-        let _ = page.update(Message::MakeSmoother("one".into()));
+        page.act(Message::MakeSmoother("one".into()));
         assert_eq!(page.settings.making.as_ref().unwrap().id, "one");
-        let _ = page.update(Message::Problem("no systemd".into()));
+        page.act(Message::Problem("no systemd".into()));
         assert_eq!(page.settings.making, None);
     }
 
@@ -779,11 +935,11 @@ mod tests {
             fps: 30,
             ..Graphics::default()
         };
-        let _ = one.update(Message::Graphics(slow));
-        follow(&mut one); // something else changed before it is saved
+        one.act(Message::Graphics(slow));
+        one.act(Message::Changed); // something else changed before it is saved
         assert_eq!(one.settings.graphics, slow);
-        let _ = one.update(Message::Save);
-        follow(&mut two);
+        one.act(Message::Save);
+        two.act(Message::Changed);
         assert_eq!(two.settings.graphics, slow);
     }
 
@@ -791,11 +947,11 @@ mod tests {
     fn a_list_that_cant_be_read_is_not_taken_over() {
         let test = Test::new("unreadable", "");
         let mut one = window(&test.0);
-        let _ = one.update(wallpaper("test-1"));
+        one.act(wallpaper("test-1"));
         let list = test.0.join(format!("cosmic/{CONFIG}/v1/list"));
         fs::write(&list, "broken").unwrap();
-        follow(&mut one);
-        let _ = one.update(wallpaper("test-2"));
+        one.act(Message::Changed);
+        one.act(wallpaper("test-2"));
         assert_eq!(ids(&window(&test.0)), ["test-1", "test-2"]);
     }
 
@@ -929,7 +1085,7 @@ mod tests {
     fn next_goes_on_from_the_one_that_is_shown() {
         let mut page = page(&["one", "two", "three"]);
         for next in ["two", "three", "one"] {
-            let _ = page.update(Message::Next);
+            page.act(Message::Next);
             assert_eq!(page.settings.current, next);
         }
     }
