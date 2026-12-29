@@ -42,6 +42,25 @@ fn eight(ten: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// What the way to the AI and back takes from a picture: colors beyond red, green and blue, and two of its ten bits
+fn lost(colors: &Colors, ten: &[u8]) -> Vec<i16> {
+    let number = |ten: &[u8; 2]| u16::from_le_bytes(*ten) as i16;
+    let back = colors.planes(&colors.rgb(&eight(ten)));
+    let both = ten.as_chunks().0.iter().zip(back.as_chunks().0);
+    both.map(|(ten, back)| number(ten) - number(back)).collect()
+}
+
+/// A picture that the AI drew, with what the two pictures it is between had lost
+fn whole(colors: &Colors, rgb: &[u8], [one, other]: &[Vec<i16>; 2], part: f32) -> Vec<u8> {
+    let mut ten = colors.planes(rgb);
+    for ((ten, one), other) in ten.as_chunks_mut().0.iter_mut().zip(one).zip(other) {
+        let lost = f32::from(*one) * (1.0 - part) + f32::from(*other) * part;
+        let all = f32::from(u16::from_le_bytes(*ten)) + lost.round();
+        *ten = (all.clamp(0.0, 1023.0) as u16).to_le_bytes();
+    }
+    ten
+}
+
 impl Job {
     pub fn go_around(&mut self) -> Result<Result<(), Stopped>> {
         let wallpaper = self.wallpaper()?;
@@ -77,6 +96,7 @@ impl Job {
             size,
             work: &work.0,
             places: Vec::new(),
+            lost: Default::default(),
             tried,
             done: tried,
         };
@@ -138,19 +158,23 @@ impl Job {
         let mut best: Option<(f32, Choice)> = None;
         let mut tried = 0;
         while let Some(choice) = choices.get(tried).copied() {
-            for (shot, to) in [&end[choice.end], &start[choice.start]]
-                .into_iter()
-                .zip(&files)
-            {
+            let shots = [&end[choice.end], &start[choice.start]];
+            for (shot, to) in shots.into_iter().zip(&files) {
                 save(&colors.rgb(&shot.planes), size, to)?;
             }
+            let lost = shots.map(|shot| {
+                let ten = shot.planes.iter();
+                let ten = ten.flat_map(|eight| (u16::from(*eight) << 2).to_le_bytes());
+                lost(colors, &ten.collect::<Vec<_>>())
+            });
             let part = (tried.min(expected) as f64 * part, part);
             let Ok(drawn) = self.between(&files, choice.between, work, part)? else {
                 return Ok(Err(Stopped));
             };
             let mut way = Vec::new();
-            for picture in drawn {
-                let planes = colors.planes(&image::open(picture)?.into_rgb8());
+            for (at, picture) in drawn.iter().enumerate() {
+                let part = (at + 1) as f32 / (choice.between + 1) as f32;
+                let planes = whole(colors, &image::open(picture)?.into_rgb8(), &lost, part);
                 way.push(eight(&planes[..planes.len() / 3]));
             }
             let way: Vec<_> = way.iter().map(Vec::as_slice).collect();
@@ -247,8 +271,9 @@ struct Artist<'a> {
     colors: Colors,
     size: (u32, u32),
     work: &'a Path,
-    /// Where its pictures belong
-    places: Vec<ClockTime>,
+    /// Where its pictures belong, and how far each is on the way
+    places: Vec<(ClockTime, f32)>,
+    lost: [Vec<i16>; 2],
     /// How much of the work was done before, and is done now
     tried: f64,
     done: f64,
@@ -264,12 +289,14 @@ impl Over for Artist<'_> {
         let files = ["end.png", "start.png"].map(|name| self.work.join(name));
         if let Some(both) = both {
             if self.places.is_empty() {
-                for (picture, to) in [&*both.end, both.start].into_iter().zip(&files) {
-                    let rgb = self.colors.rgb(&eight(&picture.map_readable()?));
-                    save(&rgb, self.size, to)?;
+                let pictures = [&*both.end, both.start].into_iter();
+                for ((picture, to), lost) in pictures.zip(&files).zip(&mut self.lost) {
+                    let ten = picture.map_readable()?;
+                    save(&self.colors.rgb(&eight(&ten)), self.size, to)?;
+                    *lost = self::lost(&self.colors, &ten);
                 }
             }
-            self.places.push(both.place);
+            self.places.push((both.place, both.part));
             return Ok(true);
         }
         let count = self.places.len();
@@ -279,15 +306,13 @@ impl Over for Artist<'_> {
         else {
             return Ok(false);
         };
-        for (place, picture) in self.places.iter().zip(drawn) {
+        for ((place, part), picture) in self.places.iter().zip(drawn) {
             if !self.job.go_on(self.done)? {
                 return Ok(false);
             }
             let rgb = image::open(picture)?.into_rgb8();
-            add(
-                *place,
-                gst::Buffer::from_mut_slice(self.colors.planes(&rgb)),
-            )?;
+            let whole = whole(&self.colors, &rgb, &self.lost, *part);
+            add(*place, gst::Buffer::from_mut_slice(whole))?;
         }
         Ok(true)
     }
@@ -297,6 +322,26 @@ impl Over for Artist<'_> {
 mod tests {
     use super::*;
     use gst_video::VideoColorimetry;
+
+    #[test]
+    fn a_picture_gets_back_what_it_lost_on_the_way_to_the_ai() {
+        gst::init().unwrap();
+        let colors: VideoColorimetry = "bt709".parse().unwrap();
+        let colors = Colors::new(&colors);
+        let ten = |planes: [[u16; 2]; 3]| -> Vec<u8> {
+            let all = planes.as_flattened().iter();
+            all.flat_map(|number| number.to_le_bytes()).collect()
+        };
+        // A dark red that no screen can show and an even gray, then the same two a bit brighter
+        let one = ten([[133, 501], [401, 512], [803, 512]]);
+        let other = ten([[141, 509], [401, 512], [803, 512]]);
+        let rgb = colors.rgb(&eight(&one));
+        assert_ne!(colors.planes(&rgb), one);
+        let lost = [&one, &other].map(|ten| lost(&colors, ten));
+        assert_eq!(whole(&colors, &rgb, &lost, 0.0), one);
+        let rgb = colors.rgb(&eight(&other));
+        assert_eq!(whole(&colors, &rgb, &lost, 1.0), other);
+    }
 
     #[test]
     fn colors_stay_the_same_on_the_way_to_the_ai() {
