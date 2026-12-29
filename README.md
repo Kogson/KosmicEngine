@@ -6,6 +6,7 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 ![The window of KosmicEngine in front of a green and violet wallpaper, with four wallpapers and their options](pictures/window.png)
 
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
+- **From Steam:** if you have Wallpaper Engine, its videos are only a click away, see below.
 - **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want. Drag them into the order
   you like, or switch on "Shuffle": then they come in random order, and all of them before one comes again.
 - **Enabled**: the switch below a wallpaper. Switched off, it stays in the list but is never shown. Click it to change its
@@ -45,6 +46,18 @@ you add are copied, so you can delete or move the originals.
 
 COSMIC on other systems, like Fedora or Arch, has not been tried. It needs GStreamer 1.24 or newer with the plugins gl,
 good, bad and libav.
+
+### Wallpapers from Steam
+
+If you have [Wallpaper Engine](https://store.steampowered.com/app/431960) in Steam, there is "From Steam" next to the "+".
+It shows the videos you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its own look,
+shuffle, smoother copies and the login screen.
+
+KosmicEngine needs no account for this. It only reads the folder that Steam downloads them to and changes nothing in there.
+On the same drive an added one takes no extra space, and it stays when you unsubscribe in Steam. Scenes and web wallpapers
+can't be shown yet, the page tells you how many of those you have.
+
+KosmicEngine has nothing to do with the makers of Steam and Wallpaper Engine. The wallpapers belong to those who made them.
 
 ### Login screen
 

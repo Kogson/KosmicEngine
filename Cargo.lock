@@ -3143,6 +3143,7 @@ dependencies = [
  "kosmicengine",
  "libcosmic",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

@@ -55,7 +55,10 @@ pub fn leave(mut settings: Settings, folder: &Path, state: &Path) -> io::Result<
         // A second name for the same file is there at once and takes no space.
         if !there(file).exists() {
             fs::hard_link(file, there(file)).or_else(|_| fs::copy(file, there(file)).map(drop))?;
-            fs::set_permissions(there(file), fs::Permissions::from_mode(0o644))?;
+            // Only if it has to be, because the file can be Steam's as well.
+            if fs::metadata(there(file))?.permissions().mode() & 0o004 == 0 {
+                fs::set_permissions(there(file), fs::Permissions::from_mode(0o644))?;
+            }
         }
     }
     wallpaper.file = there(&file).to_string_lossy().into();
@@ -137,5 +140,33 @@ mod tests {
         assert!(leave(settings, &folder, &state).is_err());
         assert_eq!(read(&state), before);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// It can be Steam's as well.
+    #[test]
+    fn a_file_that_everyone_can_read_keeps_its_rights() {
+        let home = std::env::temp_dir().join(format!("kosmicengine-rights-{}", std::process::id()));
+        let (folder, state, file) = (home.join("login"), home.join("state"), home.join("a.mp4"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&state, "[]").unwrap();
+        fs::write(&file, "").unwrap();
+        fs::write(home.join("picture.jpg"), "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o775)).unwrap();
+        let wallpaper = Wallpaper {
+            file: file.to_str().unwrap().into(),
+            moving: true,
+            ..Wallpaper::default()
+        };
+        let settings = Settings {
+            on: true,
+            list: vec![wallpaper],
+            ..Settings::default()
+        };
+        let done = leave(settings, &folder, &state);
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let there = folder.join("files/a.mp4").exists();
+        fs::remove_dir_all(&home).unwrap();
+        done.unwrap();
+        assert_eq!((mode, there), (0o775, true));
     }
 }

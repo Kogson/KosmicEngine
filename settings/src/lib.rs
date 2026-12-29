@@ -4,14 +4,17 @@
 //! every change right away.
 
 mod menu;
+mod steam;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, SystemTime},
 };
 
@@ -20,6 +23,7 @@ use cosmic::{
     cosmic_config::{self, Config, ConfigGet, ConfigSet, CosmicConfigEntry},
     dialog::file_chooser::{self, FileFilter},
     iced::Subscription,
+    widget::image::Handle,
 };
 use kosmicengine::{CONFIG, Graphics, Look, Making, Settings, Wallpaper, login};
 
@@ -38,31 +42,59 @@ struct Places<'a> {
     program: &'a Path,
 }
 
+/// What can be added
+#[derive(Debug, Clone)]
+pub enum New {
+    File(PathBuf),
+    Steam(steam::Video),
+}
+
+/// Before the number of a wallpaper from Steam, in the name of its folder
+const FROM_STEAM: &str = "steam-";
+
 /// Copies the file into a folder of its own. If that fails, nothing is left of it.
-fn add(file: &Path, places: &Places) -> Result<Wallpaper, String> {
-    let mut id = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |now| now.as_millis());
+fn add(new: &New, places: &Places) -> Result<Wallpaper, String> {
+    let (first, name) = match new {
+        New::File(file) => {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            (now.map_or(0, |now| now.as_millis()).to_string(), name)
+        }
+        New::Steam(video) => (format!("{FROM_STEAM}{}", video.id), (&*video.name).into()),
+    };
+    let (mut id, mut number) = (first.clone(), 1);
     let folder = loop {
-        let folder = places.folder.join(id.to_string());
+        let folder = places.folder.join(&id);
         match fs::create_dir_all(places.folder).and_then(|()| fs::create_dir(&folder)) {
             Ok(()) => break folder,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => id += 1,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                id = format!("{first}-{number}");
+            }
             Err(err) => return Err(format!("The wallpaper can't be saved: {err}")),
         }
     };
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    fill(file, &folder, id.to_string(), places).map_err(|problem| {
+    fill(new, &folder, id, places).map_err(|problem| {
         let _ = fs::remove_dir_all(&folder);
         format!("“{name}” can't be used: {problem}")
     })
 }
 
-fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallpaper, String> {
+fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpaper, String> {
     let text = |err: io::Error| err.to_string();
+    let (file, name) = match new {
+        New::File(file) => (file, file.file_stem().unwrap_or_default().to_string_lossy()),
+        New::Steam(video) => (&video.file, (&*video.name).into()),
+    };
     let ending = file.extension().unwrap_or_default().to_ascii_lowercase();
     let mut copy = folder.join("wallpaper").with_extension(&ending);
-    fs::copy(file, &copy).map_err(text)?;
+    // A second name for Steam's file takes no space and stays when Steam deletes its own. Other drives need a copy, and so
+    // does the login screen when only the user can read it: that changes the rights.
+    let shared = matches!(new, New::Steam(_))
+        && fs::metadata(file).is_ok_and(|file| file.permissions().mode() & 0o004 != 0);
+    if !shared || fs::hard_link(file, &copy).is_err() {
+        fs::copy(file, &copy).map_err(text)?;
+    }
     if ending == "gif" {
         let video = copy.with_extension("webm");
         ask(
@@ -93,11 +125,7 @@ fn fill(file: &Path, folder: &Path, id: String, places: &Places) -> Result<Wallp
         .map_err(|err| err.to_string())?;
     Ok(Wallpaper {
         id,
-        name: file
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into(),
+        name: name.into(),
         file: copy.to_str().ok_or("Its folder has a strange name")?.into(),
         moving,
         color: [0.0; 3],
@@ -199,6 +227,12 @@ fn here<T>(work: impl FnOnce(&Places) -> Result<T, String>) -> Result<T, String>
     })
 }
 
+async fn look_into_steam() -> Message {
+    let find = || steam::find(&std::env::home_dir().unwrap_or_default());
+    let found = tokio::task::spawn_blocking(find).await;
+    Message::Found(found.unwrap_or_default())
+}
+
 async fn pick() -> Message {
     let filter = ENDINGS
         .iter()
@@ -264,6 +298,14 @@ pub enum Message {
     Next,
     Add,
     Picked(Vec<PathBuf>),
+    /// Opens the page with the wallpapers from Steam, looks for a name there, or goes back.
+    Steam(Option<String>),
+    Found(steam::Found),
+    /// The picture of one from Steam, if it has any
+    Preview(String, Option<Handle>),
+    AddFromSteam(steam::Video),
+    /// Opens the Workshop in Steam.
+    Workshop,
     Added(Result<Wallpaper, String>),
     /// What a trash can wants to do, until someone says yes, or nothing anymore
     Ask(Option<Box<Message>>),
@@ -301,8 +343,14 @@ pub struct Page {
     /// Someone works on it and says `Message::Saved` afterwards.
     saving: bool,
     settings: Settings,
-    /// Files that still have to be added. The first one is being worked on.
-    adding: VecDeque<PathBuf>,
+    /// What still has to be added. The first one is being worked on.
+    adding: VecDeque<New>,
+    /// What Steam has
+    steam: steam::Found,
+    /// What to look for on the page with the wallpapers from Steam, while that is open
+    search: Option<String>,
+    /// The pictures on that page, by their numbers. `None` while one is made, or if there is none.
+    previews: HashMap<String, Option<Handle>>,
     /// The wallpapers whose look is not saved yet
     changed: Vec<String>,
     graphics_changed: bool,
@@ -338,6 +386,9 @@ impl Page {
             saving: false,
             settings,
             adding: VecDeque::new(),
+            steam: steam::Found::default(),
+            search: None,
+            previews: HashMap::new(),
             changed: Vec::new(),
             graphics_changed: false,
             save_pending: false,
@@ -490,10 +541,54 @@ impl Page {
     }
 
     fn add_next(&self) -> Task<Message> {
-        let Some(file) = self.adding.front().cloned() else {
+        let Some(new) = self.adding.front().cloned() else {
             return Task::none();
         };
-        beside(move |places| add(&file, places), Message::Added)
+        beside(move |places| add(&new, places), Message::Added)
+    }
+
+    fn add_all(&mut self, new: impl IntoIterator<Item = New>) -> Task<Message> {
+        let working = !self.adding.is_empty();
+        self.adding.extend(new);
+        if working {
+            return Task::none();
+        }
+        self.add_next()
+    }
+
+    fn is_added(&self, video: &steam::Video) -> bool {
+        self.settings.list.iter().any(|wallpaper| {
+            let number = wallpaper.id.strip_prefix(FROM_STEAM);
+            number.is_some_and(|number| number.split('-').next() == Some(&video.id))
+        })
+    }
+
+    fn waits(&self, video: &steam::Video) -> bool {
+        let mut waiting = self.adding.iter();
+        waiting.any(|new| matches!(new, New::Steam(other) if other.id == video.id))
+    }
+
+    /// The ones from Steam with this in their names
+    fn named(&self, search: &str) -> impl Iterator<Item = &steam::Video> {
+        let search = search.trim().to_lowercase();
+        let videos = self.steam.videos.iter();
+        videos.filter(move |video| video.name.to_lowercase().contains(&search))
+    }
+
+    /// Makes the next picture for the page with the wallpapers from Steam.
+    fn next_preview(&mut self) -> Task<Message> {
+        let next = self.steam.videos.iter().find_map(|video| {
+            let file = video.preview.clone()?;
+            (!self.previews.contains_key(&video.id)).then(|| (video.id.clone(), file))
+        });
+        let Some((id, file)) = next else {
+            return Task::none();
+        };
+        self.previews.insert(id.clone(), None);
+        beside(
+            move |_| steam::preview(&file),
+            |picture| Message::Preview(id, picture.ok()),
+        )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -641,12 +736,36 @@ impl Page {
                 return cosmic::task::future(pick());
             }
             Message::Picked(files) => {
-                let working = !self.adding.is_empty();
-                self.adding.extend(files);
-                if !working {
-                    return self.add_next();
+                return self.add_all(files.into_iter().map(New::File));
+            }
+            Message::Steam(search) => {
+                let opens = self.search.is_none() && search.is_some();
+                self.search = search;
+                if opens {
+                    return cosmic::task::future(look_into_steam());
                 }
             }
+            Message::Found(found) => {
+                self.steam = found;
+                if self.search.is_some() {
+                    return self.next_preview();
+                }
+            }
+            Message::Preview(id, picture) => {
+                self.previews.insert(id, picture);
+                return self.next_preview();
+            }
+            Message::AddFromSteam(video) => {
+                if !self.is_added(&video) && !self.waits(&video) {
+                    self.problem = None;
+                    return self.add_all([New::Steam(video)]);
+                }
+            }
+            Message::Workshop => match Command::new("xdg-open").arg(steam::WORKSHOP).spawn() {
+                // It can run as long as Steam does, and closing the window must not wait for it.
+                Ok(mut opens) => drop(thread::spawn(move || opens.wait())),
+                Err(err) => self.problem = Some(format!("Steam can't be opened: {err}")),
+            },
             Message::Added(added) => {
                 self.adding.pop_front();
                 match added {
@@ -680,8 +799,12 @@ impl Page {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        cosmic_config::config_subscription(CONFIG, CONFIG.into(), Settings::VERSION)
-            .map(|_: cosmic_config::Update<Settings>| Message::Changed)
+        Subscription::batch([
+            cosmic_config::config_subscription(CONFIG, CONFIG.into(), Settings::VERSION)
+                .map(|_: cosmic_config::Update<Settings>| Message::Changed),
+            // Once, for the button that opens its page
+            Subscription::run(|| cosmic::iced::futures::stream::once(look_into_steam())),
+        ])
     }
 
     /// Call this before the window closes.
@@ -696,7 +819,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
     struct Test(PathBuf);
 
@@ -718,11 +841,15 @@ mod tests {
         }
 
         fn add(&self, file: &str) -> Result<Wallpaper, String> {
+            self.add_new(&New::File(self.0.join(file)))
+        }
+
+        fn add_new(&self, new: &New) -> Result<Wallpaper, String> {
             let places = Places {
                 folder: &self.0.join("wallpapers"),
                 program: &self.0.join("program"),
             };
-            add(&self.0.join(file), &places)
+            add(new, &places)
         }
 
         fn wallpapers(&self) -> usize {
@@ -1182,6 +1309,154 @@ mod tests {
         assert_eq!(fade("loops", "echo true"), 0.0);
         assert_eq!(fade("jumps", "echo false"), Look::default().loop_fade);
         assert_eq!(fade("old-service", "exit 1"), Look::default().loop_fade);
+    }
+
+    fn steam(number: &str, name: &str, file: &Path) -> steam::Video {
+        steam::Video {
+            id: number.into(),
+            name: name.into(),
+            file: file.into(),
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn one_from_steam_takes_no_space_and_leaves_the_file_alone() {
+        let test = Test::new(
+            "steam",
+            r#"[ "$1" = --picture ] && cp "$(dirname "$0")/red.jpg" "$3" && echo moving"#,
+        );
+        let file = test.0.join("My video.mp4");
+        let new = New::Steam(steam("123", "Ocean: 4K/60", &file));
+        let inode = |file: &Path| fs::metadata(file).unwrap().ino();
+        let wallpaper = test.add_new(&new).unwrap();
+        assert_eq!(
+            (&*wallpaper.id, &*wallpaper.name),
+            ("steam-123", "Ocean: 4K/60")
+        );
+        assert_eq!(inode(Path::new(&wallpaper.file)), inode(&file));
+        // An old folder that is still there is not in the way.
+        assert_eq!(test.add_new(&new).unwrap().id, "steam-123-2");
+        remove("steam-123", &test.0.join("wallpapers")).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a video");
+        // The user may still change a file of their own, so that is copied.
+        let mine = test.add("My video.mp4").unwrap();
+        assert_ne!(inode(Path::new(&mine.file)), inode(&file));
+    }
+
+    #[test]
+    fn one_from_steam_on_another_drive_is_copied() {
+        let test = Test::new(
+            "drive",
+            r#"[ "$1" = --picture ] && cp "$(dirname "$0")/red.jpg" "$3" && echo moving"#,
+        );
+        let drive = PathBuf::from(format!("/dev/shm/kosmic-page-{}.mp4", std::process::id()));
+        fs::write(&drive, "a video").unwrap();
+        assert!(fs::hard_link(&drive, test.0.join("link")).is_err());
+        let wallpaper = test.add_new(&New::Steam(steam("1", "Ocean", &drive)));
+        fs::remove_file(&drive).unwrap();
+        assert_eq!(
+            fs::read_to_string(wallpaper.unwrap().file).unwrap(),
+            "a video"
+        );
+    }
+
+    #[test]
+    fn a_private_one_from_steam_is_copied() {
+        let test = Test::new(
+            "private",
+            r#"[ "$1" = --picture ] && cp "$(dirname "$0")/red.jpg" "$3" && echo moving"#,
+        );
+        let file = test.0.join("My video.mp4");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        let wallpaper = test.add_new(&New::Steam(steam("1", "Ocean", &file)));
+        assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+        assert!(Path::new(&wallpaper.unwrap().file).exists());
+    }
+
+    #[test]
+    fn a_broken_one_from_steam_is_told_by_its_name() {
+        let test = Test::new("steam-broken", "echo 'Error: Not a video' >&2; exit 1");
+        let video = steam("1", "Ocean", &test.0.join("My video.mp4"));
+        let problem = test.add_new(&New::Steam(video)).unwrap_err();
+        assert_eq!(problem, "“Ocean” can't be used: Not a video");
+        assert_eq!(test.wallpapers(), 0);
+        assert!(test.0.join("My video.mp4").exists());
+    }
+
+    #[test]
+    fn several_from_steam_wait_in_line_and_can_come_again() {
+        let mut page = page(&["other", "steam-22"]);
+        let [one, two] = ["1", "2"].map(|id| steam(id, id, Path::new("a.mp4")));
+        assert!(!page.is_added(&two) && !page.waits(&two)); // 22 is another one
+        for video in [&one, &two, &two] {
+            page.act(Message::AddFromSteam(video.clone()));
+        }
+        assert_eq!(page.adding.len(), 2);
+        assert!(page.waits(&one) && page.waits(&two));
+        page.act(wallpaper("steam-1"));
+        assert!(page.is_added(&one) && !page.waits(&one) && page.waits(&two));
+        page.act(wallpaper("steam-2-3"));
+        assert!(page.is_added(&two) && page.adding.is_empty());
+        page.act(Message::AddFromSteam(two.clone()));
+        assert!(page.adding.is_empty());
+        page.act(Message::Remove("steam-1".into()));
+        assert!(!page.is_added(&one) && page.is_added(&two));
+        page.act(Message::AddFromSteam(one.clone()));
+        assert!(page.waits(&one));
+    }
+
+    #[test]
+    fn the_page_for_steam_opens_and_finds_by_name() {
+        let mut page = page(&[]);
+        let videos = ["Ocean", "星空 at Night", "Night City"];
+        page.act(Message::Found(steam::Found {
+            videos: videos.map(|name| steam(name, name, Path::new(""))).into(),
+            ..Default::default()
+        }));
+        assert_eq!(page.search, None);
+        page.act(Message::Steam(Some(String::new())));
+        assert_eq!(page.search.as_deref(), Some(""));
+        let names = |search: &str| -> Vec<_> {
+            let found = page.named(search);
+            found.map(|video| video.name.as_str()).collect()
+        };
+        assert_eq!(names(""), videos);
+        assert_eq!(names(" night "), ["星空 at Night", "Night City"]);
+        assert_eq!(names("星"), ["星空 at Night"]);
+        assert_eq!(names("forest"), [""; 0]);
+        page.act(Message::Steam(None));
+        assert_eq!(page.search, None);
+    }
+
+    #[test]
+    fn every_preview_is_made_once() {
+        let mut page = page(&[]);
+        let mut videos = ["1", "2", "3"].map(|id| steam(id, id, Path::new("")));
+        videos[0].preview = Some("1.gif".into());
+        videos[2].preview = Some("3.gif".into());
+        let found = steam::Found {
+            videos: videos.into(),
+            ..Default::default()
+        };
+        // Only the page needs them.
+        page.act(Message::Found(found.clone()));
+        assert!(page.previews.is_empty());
+        page.act(Message::Steam(Some(String::new())));
+        page.act(Message::Found(found.clone()));
+        let made = |page: &Page| {
+            let mut made: Vec<_> = page.previews.keys().cloned().collect();
+            made.sort();
+            made
+        };
+        assert_eq!(made(&page), ["1"]);
+        let handle = Handle::from_rgba(1, 1, vec![0; 4]);
+        page.act(Message::Preview("1".into(), Some(handle)));
+        assert_eq!(made(&page), ["1", "3"]);
+        page.act(Message::Preview("3".into(), None));
+        page.act(Message::Found(found));
+        assert!(page.previews["1"].is_some() && page.previews["3"].is_none());
+        assert_eq!(made(&page), ["1", "3"]);
     }
 
     #[test]

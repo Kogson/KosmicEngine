@@ -6,12 +6,15 @@ use std::ops::RangeInclusive;
 
 use cosmic::{
     Element,
-    iced::{Alignment, Length},
+    iced::{
+        Alignment, Length,
+        core::text::{Ellipsize, EllipsizeHeightLimit},
+    },
     widget,
 };
 use kosmicengine::{Fit, Graphics, Look, Settings, Wallpaper, artist};
 
-use crate::{MINUTES, Message, Page, login_script};
+use crate::{MINUTES, Message, Page, login_script, steam};
 
 const MINUTE_NAMES: [&str; 7] = [
     "1 minute",
@@ -31,9 +34,14 @@ const WIDE: f32 = 640.0;
 const LABEL: Length = Length::Fixed(104.0);
 /// The same for all options, so the ones next to each other are in line
 const ROW: Length = Length::Fixed(30.0);
+/// How wide a wallpaper from Steam is, and how high its picture
+const TILE: Length = Length::Fixed(144.0);
 
 impl Page {
     pub fn view(&self) -> Element<'_, Message> {
+        if let Some(search) = &self.search {
+            return self.steam_page(search);
+        }
         let space = cosmic::theme::spacing();
         widget::responsive(move |size| {
             let wide = size.width >= WIDE;
@@ -55,6 +63,98 @@ impl Page {
                 .into()
         })
         .into()
+    }
+
+    /// What Steam downloaded for Wallpaper Engine
+    fn steam_page(&self, search: &str) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let back = widget::button::text("Back")
+            .leading_icon(widget::icon::from_name("go-previous-symbolic"))
+            .on_press(Message::Steam(None));
+        let mut field = widget::search_input("Search", search.to_owned())
+            .on_input(|text| Message::Steam(Some(text)))
+            .width(Length::Fixed(200.0));
+        if !search.is_empty() {
+            field = field.on_clear(Message::Steam(Some(String::new())));
+        }
+        let title = widget::row::with_capacity(2)
+            .push(back)
+            .push(widget::text::heading("From Steam"))
+            .align_y(Alignment::Center)
+            .spacing(space.space_xxs);
+        // In a narrow window the field gets a line of its own.
+        let head = widget::flex_row(vec![title.into(), field.into()])
+            .align_items(Alignment::Center)
+            .justify_content(widget::JustifyContent::SPACE_BETWEEN)
+            .width(Length::Fill);
+        let tiles: Vec<_> = self.named(search).map(|video| self.tile(video)).collect();
+        let tiles: Element<_> = if !tiles.is_empty() {
+            widget::flex_row(tiles)
+                .row_spacing(space.space_s)
+                .column_spacing(space.space_xxs)
+                .width(Length::Fill)
+                .into()
+        } else if self.steam.videos.is_empty() {
+            widget::text::body("Steam has no videos for Wallpaper Engine on this PC yet").into()
+        } else {
+            widget::text::body("No video has this name").into()
+        };
+        let more =
+            widget::button::text("Find more in the Steam Workshop").on_press(Message::Workshop);
+        let end = widget::column::with_capacity(2)
+            .push_maybe(cant_be_shown(&self.steam).map(widget::text::caption))
+            .push(more)
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
+        let page = widget::column::with_capacity(2)
+            .push(card(tiles))
+            .push(end)
+            .spacing(space.space_xxs);
+        let around = |what| widget::container::<Message, _, _>(what).padding([0, space.space_m]);
+        widget::column::with_capacity(3)
+            .push_maybe(
+                (self.problem.as_ref()).map(|text| around(widget::warning(text.as_str()).into())),
+            )
+            .push(around(card(head.into())))
+            .push(widget::scrollable(around(page.into())).height(Length::Fill))
+            .spacing(space.space_xxs)
+            .into()
+    }
+
+    fn tile(&self, video: &steam::Video) -> Element<'_, Message> {
+        let picture: Element<_> = match self.previews.get(&video.id) {
+            Some(Some(picture)) => widget::image(picture)
+                .border_radius([9.0; 4])
+                .width(TILE)
+                .height(TILE)
+                .into(),
+            _ => widget::container(widget::icon::from_name("video-x-generic-symbolic").size(32))
+                .center(TILE)
+                .into(),
+        };
+        let name = widget::text::body(video.name.clone())
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
+            .align_x(Alignment::Center)
+            .width(TILE)
+            .height(Length::Fixed(40.0)); // two lines
+        let (does, press) = if self.is_added(video) {
+            ("Added", None)
+        } else if self.waits(video) {
+            ("Adding…", None)
+        } else {
+            ("Add", Some(Message::AddFromSteam(video.clone())))
+        };
+        widget::column::with_capacity(3)
+            .push(picture)
+            .push(name)
+            .push(
+                widget::button::standard(does)
+                    .name(format!("{does} {}", video.name))
+                    .on_press_maybe(press),
+            )
+            .align_x(Alignment::Center)
+            .spacing(cosmic::theme::spacing().space_xxs)
+            .into()
     }
 
     /// The login screen belongs to the system, so this asks for the password.
@@ -223,8 +323,16 @@ impl Page {
                 .on_press(ask(Message::Remove(chosen.id.clone())));
             hint(remove, "Remove this wallpaper")
         });
-        let head: Element<_> = widget::row::with_capacity(3)
+        let steam = (self.steam != steam::Found::default()).then(|| {
+            let open = Message::Steam(Some(String::new()));
+            hint(
+                widget::button::text("From Steam").on_press(open),
+                "What you have for Wallpaper Engine in Steam",
+            )
+        });
+        let head: Element<_> = widget::row::with_capacity(4)
             .push(widget::text::heading(name).width(Length::Fill))
+            .push_maybe(steam)
             .push(hint(add, "Add wallpapers"))
             .push_maybe(remove)
             .align_y(Alignment::Center)
@@ -277,6 +385,19 @@ impl Page {
             .width(Length::Fill);
         rows(vec![head, pictures.into()])
     }
+}
+
+fn cant_be_shown(found: &steam::Found) -> Option<String> {
+    let count = |count, what| match count {
+        0 => None,
+        1 => Some(format!("1 {what}")),
+        _ => Some(format!("{count} {what}s")),
+    };
+    let scenes = count(found.scenes, "scene");
+    let both: Vec<_> = (scenes.into_iter())
+        .chain(count(found.webs, "web wallpaper"))
+        .collect();
+    (!both.is_empty()).then(|| format!("{} can't be shown yet", both.join(" and ")))
 }
 
 /// The options of one wallpaper
@@ -595,4 +716,28 @@ fn slider<'a>(
         .width(Length::Fill)
         .height(ROW)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_what_cant_be_shown() {
+        let text = |scenes, webs| {
+            let videos = Vec::new();
+            cant_be_shown(&steam::Found {
+                videos,
+                scenes,
+                webs,
+            })
+        };
+        assert_eq!(text(0, 0), None);
+        assert_eq!(text(1, 0).unwrap(), "1 scene can't be shown yet");
+        assert_eq!(
+            text(16, 1).unwrap(),
+            "16 scenes and 1 web wallpaper can't be shown yet"
+        );
+        assert_eq!(text(0, 2).unwrap(), "2 web wallpapers can't be shown yet");
+    }
 }
