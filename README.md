@@ -3,8 +3,11 @@
 A free and open source wallpaper engine for the [COSMIC](https://system76.com/cosmic) desktop. Videos, gifs and pictures
 take turns behind your windows. It only changes the wallpaper: your theme, colors and bar stay as they are.
 
+![The window of KosmicEngine in front of a green and violet wallpaper, with four wallpapers and their options](pictures/window.png)
+
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
-- **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want.
+- **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want. Drag them into the order
+  you like.
 - **Enabled**: the switch below a wallpaper. Switched off, it stays in the list but is never shown.
 - **Sharp.** A 4K or 1080p video on a 1440p screen is scaled with Lanczos, like in a good photo editor.
 - **No jump where a video starts again:** its end fades into its start. Videos that loop by themselves are recognized and
@@ -21,7 +24,7 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 
 > [!NOTE]
 > This is an early version. It only works in COSMIC, and so far it has been tested on one PC (Pop!_OS 24.04 with Nvidia
-> graphics). It brings no wallpapers of its own.
+> graphics). It brings no wallpapers of its own, videos play without sound, and all screens show the same wallpaper.
 
 If you have [Kosmic](https://github.com/Kogson/Kosmic), KosmicEngine is a page in its window and not an app of its own.
 
@@ -66,9 +69,9 @@ mv ubuntu ~/.local/share/kosmicengine/rife
 rm ubuntu.zip
 ```
 
-Open KosmicEngine again, and every video has a "Make smoother" button. The switch goes back
-to the original, the trash can next to it deletes the copy. To remove the AI, delete that `rife` folder. The copies you
-made stay.
+Open KosmicEngine again, and every video has a "Make smoother" button. When the copy is ready, a message tells you how many
+frames a second it has now. Then there is a switch to go back to the original, and a trash can that deletes the copy. To
+remove the AI, delete that `rife` folder. The copies you made stay.
 
 ## Remove
 
