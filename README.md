@@ -18,9 +18,9 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
   play. That needs a graphics card that can write H.265 (tried with NVIDIA), otherwise the fade is made while it plays.
 - **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
-- **A real loop, if you want:** "Create loop" lets the same AI draw how the end of a video turns into its start, while both
-  run on. Nothing is there twice, like in a fade. It takes a few minutes, once, and the original stays.
 - **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.
+- **A real loop, if you want:** the same AI can draw how the end of a video turns into its start, while both run on. Nothing
+  is there twice, like in a fade.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
   wallpaper pauses and leaves the graphics card's memory to it. It can also pause for maximized windows and on battery,
   show fewer pictures a second, or draw in a lower resolution. A picture without effects costs nothing.
@@ -72,7 +72,7 @@ wallpaper only plays behind it.
 This asks for your password, because the login screen belongs to the system. After an update, switch it off and on again.
 Without the window, `sudo /usr/local/lib/kosmicengine/login-screen.sh --remove` undoes it.
 
-### Smoother videos with an AI
+### Smoother videos and real loops with an AI
 
 An AI can draw the pictures between those of a video, as many as your screen can show. That happens once and makes a copy,
 so playing it needs no AI, and you can go back to the original at any time. It is not included, because it needs a graphics
@@ -88,8 +88,12 @@ rm ubuntu.zip
 ```
 
 Open KosmicEngine again, and every video has a "Make smoother" button. When the copy is ready, a message tells you how many
-frames a second it has now. Then there is a switch to go back to the original, and a trash can that deletes the copy. To
-remove the AI, delete that `rife` folder. The copies you made stay.
+frames a second it has now. Then there is a switch to go back to the original, and a trash can that deletes the copy.
+
+"Create loop" below it makes a copy as well, in about 2 to 3 minutes on the same card. If you want both, make the video
+smoother first: a loop belongs to the version it was made of.
+
+To remove the AI, delete that `rife` folder. The copies you made stay.
 
 ## Remove
 
