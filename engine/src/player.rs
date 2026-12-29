@@ -5,13 +5,13 @@
 //! 180 pictures a second, and where the video starts again it froze.
 
 use std::{
-    ffi::{c_char, c_int, c_uint, c_void},
+    ffi::{CStr, c_char, c_int, c_uint, c_void},
     fs::File,
     io::{BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -364,6 +364,31 @@ fn let_it_sleep(pipeline: &gst::Pipeline) {
     }
 }
 
+/// Who made the driver that draws
+fn who_draws(display: &GLDisplayWayland) -> Option<String> {
+    const GL_VENDOR: c_uint = 0x1F00;
+    let context = gst_gl::GLContext::new(display);
+    context.create(gst_gl::GLContext::NONE).ok()?;
+    let (send, who) = mpsc::channel();
+    context.thread_add(move |context| {
+        let ask = context.proc_address("glGetString");
+        // SAFETY: that is how OpenGL defines it, and this is the thread that draws.
+        let name = (ask != 0).then(|| unsafe {
+            let ask: extern "C" fn(c_uint) -> *const c_char = std::mem::transmute(ask);
+            ask(GL_VENDOR)
+        });
+        let name = name.filter(|name| !name.is_null());
+        // SAFETY: the driver keeps it for as long as it runs.
+        let name = name.map(|name| {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        let _ = send.send(name);
+    });
+    who.recv().ok()?
+}
+
 /// Don't wait until the screen wants the next picture. One that sleeps or is gone never does, and stopping the player
 /// would wait for it forever. The pictures come at the pace of the video anyway.
 fn never_wait(context: &gst_gl::GLContext) -> Result<()> {
@@ -524,7 +549,7 @@ impl Film {
         if let Some(cuda) = other.and_then(|film| film.pipeline.context("gst.cuda.context")) {
             pipeline.set_context(&cuda);
         }
-        let (mut film, sink) = fill(pipeline, wallpaper, graphics, target)?;
+        let (mut film, sink) = fill(pipeline, wallpaper, graphics, target, display)?;
         let bus = film.pipeline.bus().context("The pipeline has no bus")?;
         let display = display.clone();
         bus.set_sync_handler(move |_, message| {
@@ -1374,12 +1399,34 @@ fn drawing(
     })
 }
 
+/// So many pictures an Nvidia card decodes ahead. In a 4K video, a whole one can take it as long as five that only say what
+/// changed, and until it is there the wallpaper would stand still.
+const AHEAD: u32 = 6;
+
+/// They wait where the decoder makes them. As textures they would come while others are drawn, and for that the driver waits
+/// actively: three times the work for the processor. Drawn by anything else, hardly any picture came in time.
+fn ahead(display: &GLDisplayWayland) -> Result<Vec<gst::Element>> {
+    static NVIDIA: OnceLock<bool> = OnceLock::new();
+    let Ok(to_texture) = make("cudadownload") else {
+        return Ok(Vec::new());
+    };
+    if !NVIDIA.get_or_init(|| who_draws(display).is_some_and(|who| who.contains("NVIDIA"))) {
+        return Ok(Vec::new());
+    }
+    let queue = make("queue")?;
+    queue.set_property("max-size-buffers", AHEAD);
+    queue.set_property("max-size-bytes", 0_u32);
+    queue.set_property("max-size-time", 0_u64);
+    Ok(vec![queue, to_texture])
+}
+
 /// From the file to the screen
 fn fill(
     pipeline: gst::Pipeline,
     wallpaper: &Wallpaper,
     graphics: &Graphics,
     target: &Target,
+    display: &GLDisplayWayland,
 ) -> Result<(Film, gst::Element)> {
     let source = source(Path::new(&wallpaper.file))?;
     let Drawing {
@@ -1394,10 +1441,12 @@ fn fill(
     sink.set_property("ignore-alpha", false);
     sink.set_property("force-aspect-ratio", false); // the shader fits it already
     chain.push(sink.clone());
+    if wallpaper.moving && !graphics.processor {
+        chain.splice(0..0, ahead(display)?);
+    }
     pipeline.add(&source)?;
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
-    // Decoding ahead with a queue here would double the work of the processor: the graphics card's driver waits actively.
     let way_in = chain[0].static_pad("sink").context("There is no way in")?;
     close_gap(&way_in);
     join(&source, way_in);
