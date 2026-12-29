@@ -34,11 +34,11 @@ pub struct Settings {
     /// The ids of those that were already there, while they are shuffled
     pub round: Vec<String>,
     pub graphics: Graphics,
-    /// The service's other job, see `--smooth`
+    /// The service's other jobs, see `--smooth` and `--around`
     pub making: Option<Making>,
 }
 
-/// The wallpaper that gets more pictures a second right now, or did not get them
+/// The wallpaper that gets a copy from the AI right now, or did not get it
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Making {
@@ -53,6 +53,8 @@ pub struct Making {
     /// The number of the program that does it
     pub process: u32,
     pub problem: Option<String>,
+    /// It gets a loop, and not more pictures a second.
+    pub around: bool,
 }
 
 impl Making {
@@ -258,6 +260,18 @@ pub struct Wallpaper {
     pub frames: Option<(f32, f32)>,
 }
 
+const AROUND: &str = "-around.mp4";
+
+/// The name of the copy of a video that goes around
+pub fn around(file: &Path) -> PathBuf {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!("{name}{AROUND}"))
+}
+
+pub fn is_around(file: &Path) -> bool {
+    file.to_string_lossy().ends_with(AROUND)
+}
+
 pub fn frames((from, to): (f32, f32)) -> String {
     format!("{from:.0} → {to:.0} frames a second")
 }
@@ -268,8 +282,34 @@ impl Wallpaper {
         Path::new(&self.file).with_file_name("smooth.mp4")
     }
 
+    /// Also when it goes around
     pub fn is_smooth(&self) -> bool {
-        Path::new(&self.file) == self.smooth()
+        let smooth = self.smooth();
+        let file = Path::new(&self.file);
+        file == smooth || file == around(&smooth)
+    }
+
+    /// The copy of what plays now whose end goes over into its start
+    pub fn around(&self) -> PathBuf {
+        let file = Path::new(&self.file);
+        if self.is_around() {
+            file.into()
+        } else {
+            around(file)
+        }
+    }
+
+    pub fn is_around(&self) -> bool {
+        is_around(Path::new(&self.file))
+    }
+
+    /// What that copy was made of
+    pub fn straight(&self) -> Option<PathBuf> {
+        match (self.is_around(), self.is_smooth()) {
+            (false, _) => Some(self.file.clone().into()),
+            (true, true) => Some(self.smooth()),
+            (true, false) => self.original(),
+        }
     }
 
     /// The file that was added
@@ -321,6 +361,9 @@ impl Settings {
         self.graphics = self.graphics.clamped();
         for wallpaper in &mut self.list {
             wallpaper.look = wallpaper.look.clamped();
+            if wallpaper.is_around() {
+                wallpaper.look.loop_fade = 0.0;
+            }
         }
         self
     }
@@ -425,6 +468,49 @@ mod tests {
     fn the_program_is_next_to_the_wallpapers() {
         assert_eq!(program().parent(), folder().parent());
         assert!(program().ends_with("kosmicengine/kosmicengine"));
+    }
+
+    #[test]
+    fn every_version_of_a_video_has_its_own_loop() {
+        let folder =
+            std::env::temp_dir().join(format!("kosmicengine-around-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let original = folder.join("wallpaper.webm");
+        std::fs::write(&original, "").unwrap();
+        let of = |file: &Path| Wallpaper {
+            file: file.to_str().unwrap().into(),
+            ..Wallpaper::default()
+        };
+        let smooth = folder.join("smooth.mp4");
+        for (straight, is_smooth, name) in [
+            (&original, false, "wallpaper-around.mp4"),
+            (&smooth, true, "smooth-around.mp4"),
+        ] {
+            let plays = of(straight);
+            assert_eq!(plays.around(), folder.join(name));
+            assert_eq!((plays.is_around(), plays.is_smooth()), (false, is_smooth));
+            assert_eq!(plays.straight().as_ref(), Some(straight));
+            let plays = of(&plays.around());
+            assert_eq!(plays.around(), folder.join(name));
+            assert_eq!((plays.is_around(), plays.is_smooth()), (true, is_smooth));
+            assert_eq!(plays.straight().as_ref(), Some(straight));
+            assert_eq!(plays.original().as_ref(), Some(&original));
+            assert_eq!(plays.smooth(), smooth);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn what_goes_around_needs_no_fade() {
+        let mut settings = settings(&["one", "two"]);
+        settings.list[0].file = "/a/smooth.mp4".into();
+        settings.list[1].file = "/a/smooth-around.mp4".into();
+        let fades = settings
+            .clamped()
+            .list
+            .into_iter()
+            .map(|one| one.look.loop_fade);
+        assert_eq!(fades.collect::<Vec<_>>(), [Look::default().loop_fade, 0.0]);
     }
 
     /// Kosmic's page can be older or newer than the service, and both read the same settings.

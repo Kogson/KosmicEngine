@@ -728,7 +728,7 @@ impl Player {
         };
         let start = match from {
             Begin::Picture if copy.is_some() => START, // there its picture is
-            Begin::Picture => its_picture(whole),
+            Begin::Picture => its_picture(Path::new(&wallpaper.file), whole),
             _ => {
                 let place = place + turn - around(first, turn);
                 (gst::SeekFlags::empty(), around(place, turn))
@@ -845,9 +845,13 @@ impl Drop for Player {
 
 const START: (gst::SeekFlags, gst::ClockTime) = (gst::SeekFlags::empty(), gst::ClockTime::ZERO);
 
-/// Where in a video the picture is that COSMIC shows. The first ones are often black.
-pub fn its_picture(length: gst::ClockTime) -> (gst::SeekFlags, gst::ClockTime) {
-    (gst::SeekFlags::KEY_UNIT, length / 4)
+/// Where in a video the picture is that COSMIC shows. The first ones are often black. A copy that goes around starts there.
+pub fn its_picture(file: &Path, length: gst::ClockTime) -> (gst::SeekFlags, gst::ClockTime) {
+    if kosmicengine::is_around(file) {
+        START
+    } else {
+        (gst::SeekFlags::KEY_UNIT, length / 4)
+    }
 }
 
 fn seek(
@@ -921,7 +925,7 @@ fn take(file: &Path, chain: &[gst::Element], to: &Path) -> Result<bool> {
         let length = (pipeline.query_duration::<gst::ClockTime>())
             .filter(|length| *length > gst::ClockTime::from_mseconds(100));
         if let Some(length) = length {
-            let (how, at) = its_picture(length);
+            let (how, at) = its_picture(file, length);
             if pipeline
                 .seek_simple(gst::SeekFlags::FLUSH | how, at)
                 .is_ok()

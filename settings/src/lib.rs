@@ -173,16 +173,48 @@ fn set_login(asks: &Path, script: &Path, on: bool) -> Result<(), String> {
     ))
 }
 
+/// What an AI can make of a wallpaper, in a copy next to it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Extra {
+    /// More pictures a second
+    Smooth,
+    /// Its end turns into its start.
+    Around,
+}
+
+impl Extra {
+    fn copy(self, wallpaper: &Wallpaper) -> PathBuf {
+        match self {
+            Self::Smooth => wallpaper.smooth(),
+            Self::Around => wallpaper.around(),
+        }
+    }
+
+    /// Whether that copy is what it shows
+    fn plays(self, wallpaper: &Wallpaper) -> bool {
+        match self {
+            Self::Smooth => wallpaper.is_smooth(),
+            Self::Around => wallpaper.is_around(),
+        }
+    }
+}
+
 /// Starts it next to the window, which can be closed then. There is only one at a time, because they have one name.
-fn make_smoother(id: &str) -> Result<(), String> {
+fn draw(extra: Extra, id: &str) -> Result<(), String> {
     let started = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--nice=19"])
         .args([
             "--unit=kosmicengine-smooth",
-            "--description=Makes a wallpaper smoother (KosmicEngine)",
+            "--description=Lets an AI draw a copy of a wallpaper (KosmicEngine)",
         ])
         .arg(kosmicengine::program())
-        .args(["--smooth", id])
+        .args([
+            match extra {
+                Extra::Smooth => "--smooth",
+                Extra::Around => "--around",
+            },
+            id,
+        ])
         .output();
     match started {
         Ok(started) if started.status.success() => Ok(()),
@@ -325,12 +357,12 @@ pub enum Message {
     Save,
     Saved(Result<(), String>),
     /// Lets an AI make a copy with more pictures a second.
-    MakeSmoother(String),
+    Make(Extra, String),
     StopMaking,
     /// Shows the copy, or the original again
-    Smooth(bool),
+    Play(Extra, bool),
     /// Deletes the copy with more pictures a second of this wallpaper.
-    RemoveSmooth(String),
+    RemoveCopy(Extra, String),
     /// The settings on the disk did, which the service changes too.
     Changed,
     Problem(String),
@@ -447,14 +479,24 @@ impl Page {
             .or_else(|| self.settings.shown())
     }
 
-    /// Its copy with more pictures a second, or the original
-    fn play_smooth(&mut self, id: &str, smooth: bool) {
+    /// Its copy, or what that was made of. Only the other part changes: what goes around goes on with that, if it can.
+    fn play(&mut self, id: &str, extra: Extra, on: bool) {
+        let version = |wallpaper: &Wallpaper| match (extra, on) {
+            (Extra::Around, true) => Some(wallpaper.around()),
+            (Extra::Around, false) => wallpaper.straight(),
+            (Extra::Smooth, _) => {
+                let straight = if on {
+                    wallpaper.smooth()
+                } else {
+                    wallpaper.original()?
+                };
+                let around = Some(kosmicengine::around(&straight));
+                let around = around.filter(|around| wallpaper.is_around() && around.exists());
+                Some(around.unwrap_or(straight))
+            }
+        };
         if let Some(wallpaper) = self.wallpaper(id)
-            && let Some(file) = (if smooth {
-                Some(wallpaper.smooth())
-            } else {
-                wallpaper.original()
-            })
+            && let Some(file) = version(wallpaper)
             && let Some(file) = file.to_str().map(String::from)
         {
             self.change_wallpaper(id.into(), move |wallpaper| wallpaper.file.clone_from(&file));
@@ -690,14 +732,15 @@ impl Page {
                 self.save_changes();
                 return self.act_on(Message::Changed);
             }
-            Message::MakeSmoother(id) => {
+            Message::Make(extra, id) => {
                 self.problem = None;
                 self.settings.making = Some(Making {
                     id: id.clone(),
+                    around: extra == Extra::Around,
                     ..Making::default()
                 });
                 return beside(
-                    move |_| make_smoother(&id),
+                    move |_| draw(extra, &id),
                     |started| match started {
                         Ok(()) => Message::Save,
                         Err(err) => Message::Problem(format!("The AI can't be started: {err}")),
@@ -708,21 +751,24 @@ impl Page {
                 self.settings.making = None;
                 self.save("making", None::<Making>);
             }
-            Message::Smooth(smooth) => {
+            Message::Play(extra, on) => {
                 if let Some(id) = self.chosen().map(|chosen| chosen.id.clone()) {
-                    self.play_smooth(&id, smooth);
+                    self.play(&id, extra, on);
                 }
             }
-            Message::RemoveSmooth(id) => {
+            Message::RemoveCopy(extra, id) => {
                 self.asking = None;
                 self.problem = None;
-                self.play_smooth(&id, false); // first, so nobody plays a file that is gone
+                self.play(&id, extra, false); // first, so nobody plays a file that is gone
                 match self.wallpaper(&id) {
-                    Some(wallpaper) if wallpaper.is_smooth() => {
+                    Some(wallpaper) if extra.plays(wallpaper) => {
                         self.problem = Some("The copy stays, because the original is gone".into());
                     }
                     Some(wallpaper) => {
-                        let copy = wallpaper.smooth();
+                        let copy = extra.copy(wallpaper);
+                        if extra == Extra::Smooth {
+                            let _ = fs::remove_file(kosmicengine::around(&copy));
+                        }
                         self.later(|_| {
                             fs::remove_file(copy)
                                 .map_err(|err| format!("The copy can't be deleted: {err}"))
@@ -976,7 +1022,7 @@ mod tests {
         assert_eq!(chosen(&page).as_deref(), Some("sky"));
         page.act(Message::Look(gray));
         page.act(Message::Save);
-        page.act(Message::Smooth(true));
+        page.act(Message::Play(Extra::Smooth, true));
         let now = saved();
         assert_eq!(now.shown().unwrap().id, "sea");
         assert_eq!((now.list[1].look, now.list[1].is_smooth()), (gray, true));
@@ -1117,10 +1163,10 @@ mod tests {
         page.settings.list[1].file = folder.join("smooth.mp4").to_str().unwrap().into();
         page.settings.current = "one".into();
         let file = |page: &Page| PathBuf::from(&page.settings.list[1].file);
-        page.act(Message::Smooth(false));
+        page.act(Message::Play(Extra::Smooth, false));
         assert_eq!(file(&page), folder.join("wallpaper.webm"));
         assert!(!page.settings.list[1].is_smooth());
-        page.act(Message::Smooth(true));
+        page.act(Message::Play(Extra::Smooth, true));
         assert_eq!(file(&page), folder.join("smooth.mp4"));
         assert_eq!(page.settings.list[0].file, "");
     }
@@ -1138,14 +1184,14 @@ mod tests {
             file: copy.to_str().unwrap().into(),
             ..Wallpaper::default()
         })));
-        page.act(Message::RemoveSmooth(String::new()));
+        page.act(Message::RemoveCopy(Extra::Smooth, String::new()));
         assert_eq!(Path::new(&page.settings.list[0].file), original);
         assert!(original.exists() && !copy.exists());
         assert_eq!(page.problem, None);
         // Without the original it is the only one there is.
         fs::rename(&original, &copy).unwrap();
-        page.act(Message::Smooth(true));
-        page.act(Message::RemoveSmooth(String::new()));
+        page.act(Message::Play(Extra::Smooth, true));
+        page.act(Message::RemoveCopy(Extra::Smooth, String::new()));
         assert!(copy.exists() && page.settings.list[0].is_smooth());
         assert!(page.problem.is_some());
         // It stays as well if the list can't be saved, because that still has it.
@@ -1154,10 +1200,53 @@ mod tests {
         let allow = |mode| fs::set_permissions(settings, fs::Permissions::from_mode(mode)).unwrap();
         allow(0o555);
         let mut page = window(&test.0);
-        page.act(Message::RemoveSmooth(String::new()));
+        page.act(Message::RemoveCopy(Extra::Smooth, String::new()));
         allow(0o755);
         assert!(copy.exists() && page.settings.list[0].is_smooth());
         assert!(page.problem.unwrap().contains("could not be saved"));
+    }
+
+    #[test]
+    fn a_loop_belongs_to_the_version_that_plays() {
+        let test = Test::new("around", "");
+        let folder = test.0.join("wallpapers/one");
+        fs::create_dir_all(&folder).unwrap();
+        let of = |name: &str| folder.join(name);
+        let all = ["wallpaper.webm", "smooth.mp4", "smooth-around.mp4"];
+        for file in all {
+            fs::write(of(file), "").unwrap();
+        }
+        let mut page = window(&test.0);
+        page.act(Message::Added(Ok(Wallpaper {
+            file: of("smooth.mp4").to_str().unwrap().into(),
+            ..Wallpaper::default()
+        })));
+        let plays = |page: &Page| {
+            let file = Path::new(&page.settings.list[0].file).file_name();
+            file.unwrap().to_str().unwrap().to_owned()
+        };
+        page.act(Message::Play(Extra::Around, true));
+        assert_eq!(plays(&page), "smooth-around.mp4");
+        // The original has no loop yet, and what plays then is not the loop of the other one.
+        page.act(Message::Play(Extra::Smooth, false));
+        assert_eq!(plays(&page), "wallpaper.webm");
+        fs::write(of("wallpaper-around.mp4"), "").unwrap();
+        page.act(Message::Play(Extra::Around, true));
+        page.act(Message::Play(Extra::Smooth, true));
+        assert_eq!(plays(&page), "smooth-around.mp4");
+        page.act(Message::Play(Extra::Smooth, false));
+        assert_eq!(plays(&page), "wallpaper-around.mp4");
+        page.act(Message::RemoveCopy(Extra::Around, String::new()));
+        assert_eq!(plays(&page), "wallpaper.webm");
+        assert!(!of("wallpaper-around.mp4").exists());
+        assert!(all.iter().all(|file| of(file).exists()));
+        // The loop of the smoother copy goes with it.
+        page.act(Message::Play(Extra::Smooth, true));
+        page.act(Message::Play(Extra::Around, true));
+        page.act(Message::RemoveCopy(Extra::Smooth, String::new()));
+        assert_eq!(plays(&page), "wallpaper.webm");
+        assert!(!of("smooth.mp4").exists() && !of("smooth-around.mp4").exists());
+        assert_eq!(page.problem, None);
     }
 
     #[test]
@@ -1177,7 +1266,7 @@ mod tests {
         }
         let copy = |id: &str| test.0.join("wallpapers").join(id).join("smooth.mp4");
         let ask = |message| Message::Ask(Some(Box::new(message)));
-        page.act(ask(Message::RemoveSmooth("one".into())));
+        page.act(ask(Message::RemoveCopy(Extra::Smooth, "one".into())));
         assert!(copy("one").exists());
         page.act(Message::Show("two".into())); // the service shows the next one meanwhile
         let yes = page.asking.clone().unwrap();
@@ -1198,8 +1287,11 @@ mod tests {
     #[test]
     fn what_cant_start_is_not_shown_as_running() {
         let mut page = page(&["one"]);
-        page.act(Message::MakeSmoother("one".into()));
+        page.act(Message::Make(Extra::Smooth, "one".into()));
         assert_eq!(page.settings.making.as_ref().unwrap().id, "one");
+        assert!(!page.settings.making.as_ref().unwrap().around);
+        page.act(Message::Make(Extra::Around, "one".into()));
+        assert!(page.settings.making.as_ref().unwrap().around);
         page.act(Message::Problem("no systemd".into()));
         assert_eq!(page.settings.making, None);
     }

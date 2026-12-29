@@ -421,10 +421,10 @@ impl Writer {
 }
 
 /// A folder that is gone afterwards, however it ends
-struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new(path: PathBuf) -> Result<Self> {
+    pub fn new(path: PathBuf) -> Result<Self> {
         let _ = fs::remove_dir_all(&path); // from a time when the PC was switched off
         fs::create_dir_all(&path)?;
         Ok(Self(path))
@@ -438,9 +438,11 @@ impl Drop for Folder {
 }
 
 /// Makes the copy of one wallpaper. The window can be closed meanwhile, it follows over the settings.
-struct Job {
-    config: Config,
-    id: String,
+pub struct Job {
+    pub config: Config,
+    pub id: String,
+    /// It makes a loop, see [`crate::around`].
+    around: bool,
     screen: Screen,
     /// Nobody rings it, but the screen wants to have one.
     bell: UnixStream,
@@ -450,24 +452,41 @@ struct Job {
     /// For how long already, without pauses
     worked: Duration,
     /// Until when that is counted
-    last: Instant,
+    pub last: Instant,
     told: Option<Making>,
+    /// The AI worked at least once.
+    drew: bool,
+}
+
+/// Without that program there is no message, but the window tells it too.
+pub fn notify(what: &str, more: &str) {
+    let _ = Command::new("notify-send")
+        .args(["--app-name=KosmicEngine", "--icon=video-x-generic", "--"])
+        .args([what, more])
+        .status();
+}
+
+/// The name that the AI wants for a picture
+pub fn name(folder: &Path, picture: usize) -> PathBuf {
+    folder.join(format!("{picture:08}.png"))
 }
 
 /// It should end before it is done.
-struct Stopped;
+pub struct Stopped;
 
-pub fn make(id: &str) -> Result<()> {
+/// `around`: a loop, and not more pictures a second
+pub fn make(id: &str, around: bool) -> Result<()> {
     let config = crate::config()?;
     let now = config.get::<Option<Making>>("making").ok().flatten();
     ensure!(
         !now.is_some_and(|now| now.goes_on() && now.process != std::process::id()),
-        "Another wallpaper gets more pictures right now"
+        "The AI works on another wallpaper right now"
     );
     let (_ringer, bell) = UnixStream::pair()?;
     let mut job = Job {
         config,
         id: id.into(),
+        around,
         screen: Screen::new()?,
         bell,
         done: 0.0,
@@ -475,9 +494,10 @@ pub fn make(id: &str) -> Result<()> {
         worked: Duration::ZERO,
         last: Instant::now(),
         told: None,
+        drew: false,
     };
     job.tell(None)?;
-    match job.run() {
+    match if around { job.go_around() } else { job.run() } {
         Ok(Ok(())) => job.config.set("making", None::<Making>)?,
         Ok(Err(Stopped)) => {}
         Err(err) => {
@@ -500,6 +520,7 @@ impl Job {
             frames: self.frames,
             process: std::process::id(),
             problem,
+            around: self.around,
         };
         if self.told.as_ref() != Some(&new) {
             self.config.set("making", Some(&new))?;
@@ -517,7 +538,7 @@ impl Job {
     }
 
     /// To be asked again and again. Says how far it is, and waits as long as it should rest.
-    fn go_on(&mut self, done: f64) -> Result<bool> {
+    pub fn go_on(&mut self, done: f64) -> Result<bool> {
         if self.last.elapsed() < STEP {
             return Ok(true);
         }
@@ -538,15 +559,26 @@ impl Job {
         }
     }
 
-    fn run(&mut self) -> Result<Result<(), Stopped>> {
-        let list = self.config.get::<Vec<Wallpaper>>("list")?;
-        let wallpaper = (list.into_iter().find(|wallpaper| wallpaper.id == self.id))
-            .context("There is no such wallpaper")?;
-        let file = wallpaper.original().context("Its file is gone")?;
+    pub fn wallpaper(&self) -> Result<Wallpaper> {
         ensure!(artist().is_dir(), "The AI for it is not installed");
+        let list = self.config.get::<Vec<Wallpaper>>("list")?;
+        (list.into_iter().find(|wallpaper| wallpaper.id == self.id))
+            .context("There is no such wallpaper")
+    }
+
+    /// The size of the largest screen
+    pub fn largest(&self) -> Result<(u32, u32)> {
+        let sizes = self.screen.modes().into_iter().map(|mode| mode.0);
+        sizes
+            .max_by_key(|size| size.0 * size.1)
+            .context("There is no screen")
+    }
+
+    fn run(&mut self) -> Result<Result<(), Stopped>> {
+        let wallpaper = self.wallpaper()?;
+        let file = wallpaper.original().context("Its file is gone")?;
+        let screen = self.largest()?;
         let modes = self.screen.modes();
-        let screen = (modes.iter().map(|mode| mode.0)).max_by_key(|size| size.0 * size.1);
-        let screen = screen.context("There is no screen")?;
         let fastest = modes.iter().map(|mode| mode.1).fold(0.0, f64::max);
 
         let small = format!("format=GRAY8, width={}, height={}", SMALL.0, SMALL.1);
@@ -613,14 +645,13 @@ impl Job {
             .context("Its folder has a strange name")?
             .into();
         wallpaper.frames = Some(frames);
+        let _ = fs::remove_file(wallpaper.around()); // that was made of the copy from before
         let name = wallpaper.name.clone();
         self.config.set("list", list)?;
-        // Without that program there is no message, but the window tells it too.
-        let _ = Command::new("notify-send")
-            .args(["--app-name=KosmicEngine", "--icon=video-x-generic", "--"])
-            .arg(format!("{name} is smoother now"))
-            .arg(kosmicengine::frames(frames))
-            .status();
+        notify(
+            &format!("{name} is smoother now"),
+            &kosmicengine::frames(frames),
+        );
         Ok(Ok(()))
     }
 
@@ -638,7 +669,6 @@ impl Job {
         let (given, start) = (work.join("given"), work.join("start"));
         fs::create_dir(&given)?;
         fs::create_dir(&start)?;
-        let name = |folder: &Path, picture: usize| folder.join(format!("{picture:08}.png"));
         let video = Video::open(
             file,
             &format!("format=Y444, width={}, height={}", size.0, size.1),
@@ -669,15 +699,15 @@ impl Job {
                 have += 1;
             }
             let steps = film.len() as f64;
-            let part = (from as f64 / steps, piece.film as f64 / steps);
+            // The AI is the first half of it.
+            let part = (from as f64 / steps, piece.film as f64 / steps / 2.0);
             let new = Folder::new(work.join("new"))?;
             let count = (piece.given as f64 * times) as usize;
             if self.ask(&given, &new.0, count, part)?.is_err() {
                 return Ok(Err(Stopped));
             }
             for picture in 1..=piece.kept {
-                // The AI was the first half of it.
-                let written = 0.5 + 0.5 * picture as f64 / piece.kept as f64;
+                let written = 1.0 + picture as f64 / piece.kept as f64;
                 if !self.go_on(part.0 + part.1 * written)? {
                     return Ok(Err(Stopped));
                 }
@@ -691,8 +721,8 @@ impl Job {
         Ok(Ok(()))
     }
 
-    /// Runs the AI once: `count` pictures from those in `given`. `part` is where this piece starts and how long it is.
-    fn ask(
+    /// Runs the AI once: `count` pictures from those in `given`. `part` is how much is done before, and how much this is.
+    pub fn ask(
         &mut self,
         given: &Path,
         new: &Path,
@@ -722,10 +752,11 @@ impl Job {
                 return Ok(Err(Stopped));
             };
             if good && fs::read_dir(new)?.count() == count {
+                self.drew = true;
                 break;
             }
             // When it worked before, something else needs the memory of the graphics card right now.
-            if part.0 == 0.0 || tries == 10 {
+            if !self.drew || tries == 10 {
                 bail!(
                     "The AI did not make it: {}",
                     reason(&fs::read_to_string(&log)?)
@@ -771,7 +802,7 @@ impl Job {
                 return Ok(None);
             }
             let ready = fs::read_dir(new)?.count() as f64 / count as f64;
-            self.done = part.0 + part.1 * ready / 2.0;
+            self.done = part.0 + part.1 * ready;
             self.tell(None)?;
         }
     }
@@ -788,7 +819,7 @@ fn reason(log: &str) -> &str {
 /// How a video stores its colors: as brightness and two differences to it. The AI wants red, green and blue. GStreamer is up
 /// to three of 255 steps off on the way there, and what it adds on the way back does not make that good.
 #[derive(Clone, Debug, PartialEq)]
-struct Colors {
+pub struct Colors {
     /// How much of the brightness is red and blue
     red: f32,
     blue: f32,
@@ -801,7 +832,7 @@ struct Colors {
 }
 
 impl Colors {
-    fn new(colors: &gst_video::VideoColorimetry) -> Self {
+    pub fn new(colors: &gst_video::VideoColorimetry) -> Self {
         let (red, blue) = colors.matrix().kr_kb().unwrap_or((0.2126, 0.0722));
         let full = colors.range() == gst_video::VideoColorRange::Range0_255;
         let (black, white, most) = if full {
@@ -820,7 +851,7 @@ impl Colors {
     }
 
     /// From three planes, 8 bits each
-    fn rgb(&self, planes: &[u8]) -> Vec<u8> {
+    pub fn rgb(&self, planes: &[u8]) -> Vec<u8> {
         let (light, rest) = planes.split_at(planes.len() / 3);
         let (blues, reds) = rest.split_at(light.len());
         let mut rgb = Vec::with_capacity(planes.len());
@@ -836,7 +867,7 @@ impl Colors {
     }
 
     /// To three planes, 10 bits each
-    fn planes(&self, rgb: &[u8]) -> Vec<u8> {
+    pub fn planes(&self, rgb: &[u8]) -> Vec<u8> {
         let size = rgb.len() / 3 * 2;
         let mut planes = vec![0; size * 3];
         let (lights, rest) = planes.split_at_mut(size);
@@ -858,7 +889,7 @@ impl Colors {
 }
 
 /// Fast to write and read, because it is gone soon.
-fn save(picture: &[u8], size: (u32, u32), to: &Path) -> Result<()> {
+pub fn save(picture: &[u8], size: (u32, u32), to: &Path) -> Result<()> {
     let file = BufWriter::new(fs::File::create(to)?);
     let png = PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub);
     Ok(png.write_image(picture, size.0, size.1, ExtendedColorType::Rgb8)?)

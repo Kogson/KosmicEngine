@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use gst::ClockTime;
+use anyhow::{Context, Result, bail, ensure};
+use gst::{ClockTime, prelude::*};
 use kosmicengine::Wallpaper;
 
 use crate::{
@@ -27,9 +27,28 @@ const ENCODERS: [&str; 2] = [
     // shortcut: never tried, there was no AMD or Intel card. If it fails, the fade stays live.
     "vah265enc rate-control=cqp qpi=17 qpp=19 qpb=21 key-int-max=60",
 ];
-const FORMAT: &str = "format=P010_10LE";
+pub const FORMAT: &str = "format=P010_10LE";
 /// So many bytes stay free on the disk.
 const FREE: u64 = 1 << 30;
+
+/// The first one that works here
+pub fn encoder() -> Result<Option<&'static str>> {
+    gst::init()?;
+    let works = |encoder: &&str| {
+        let what = format!("video/x-raw, {FORMAT}, width=1280, height=720, framerate=30/1");
+        let test = format!("videotestsrc num-buffers=3 ! {what} ! {encoder} ! fakesink");
+        let Ok(test) = gst::parse::launch(&test) else {
+            return false;
+        };
+        let end = test.set_state(gst::State::Playing).ok().and_then(|_| {
+            let kinds = [gst::MessageType::Eos, gst::MessageType::Error];
+            (test.bus()?).timed_pop_filtered(ClockTime::from_seconds(10), &kinds)
+        });
+        let _ = test.set_state(gst::State::Null);
+        end.is_some_and(|end| end.type_() == gst::MessageType::Eos)
+    };
+    Ok(ENCODERS.into_iter().find(works))
+}
 
 fn fade(wallpaper: &Wallpaper) -> f32 {
     wallpaper.look.loop_fade * wallpaper.look.speed
@@ -119,18 +138,13 @@ pub fn make(id: &str, screen: (u32, u32)) -> Result<()> {
         }
     };
     let size = zoomed(&wallpaper, screen);
-    let there = |encoder: &str| {
-        let mut words = encoder.split_whitespace();
-        words.any(|word| word.ends_with("h265enc") && gst::ElementFactory::find(word).is_some())
+    let copy = Copy {
+        to: &part,
+        screen: size,
+        format: FORMAT,
+        encoder: encoder()?.context("The graphics card has no H.265 encoder")?,
     };
-    gst::init()?;
-    let mut made = Err(anyhow!("The graphics card has no H.265 encoder"));
-    for encoder in ENCODERS.into_iter().filter(|encoder| there(encoder)) {
-        made = write(file, fade(&wallpaper), size, encoder, &part, &mut go_on);
-        if made.is_ok() {
-            break;
-        }
-    }
+    let made = write(file, fade(&wallpaper), &copy, &mut Fade(&mut go_on));
     if let Ok(Some(start)) = made {
         let copy = folder.join(format!("{name}{}.mp4", start.mseconds()));
         fs::rename(part, &copy)?;
@@ -140,37 +154,88 @@ pub fn make(id: &str, screen: (u32, u32)) -> Result<()> {
     made.map(drop)
 }
 
-/// Writes the video from its picture on, once around: its end fades into its start, `fade` seconds long. Tells where in the
-/// video that is, or `None` if it should not go on.
-fn write(
-    file: &Path,
-    fade: f32,
-    screen: (u32, u32),
-    encoder: &str,
-    to: &Path,
-    go_on: &mut dyn FnMut() -> Result<bool>,
-) -> Result<Option<ClockTime>> {
-    let video = Video::open(file, FORMAT)?;
-    ensure!(video.square(), "Its pixels are no squares");
+/// The last pictures of a video run together with its first ones.
+pub struct Both<'a> {
+    pub place: ClockTime,
+    pub end: gst::Buffer,
+    pub start: &'a gst::BufferRef,
+    /// How far it is on the way from the end to the start, from 0 to 1
+    pub part: f32,
+}
+
+/// Where the pictures between end and start go to, with their place
+pub type Add<'a> = &'a mut dyn FnMut(ClockTime, gst::Buffer) -> Result<()>;
+
+/// How a copy goes over from its end into its start
+pub trait Over {
+    /// Is asked at every picture. `done` is from 0 to 1.
+    fn go_on(&mut self, done: f64) -> Result<bool>;
+    /// Gets them all in order, and `None` after the last one. It may keep some and add them later. Tells whether to go on.
+    fn next(&mut self, both: Option<Both>, add: Add) -> Result<bool>;
+}
+
+struct Fade<F>(F);
+
+impl<F: FnMut() -> Result<bool>> Over for Fade<F> {
+    fn go_on(&mut self, _done: f64) -> Result<bool> {
+        self.0()
+    }
+
+    fn next(&mut self, both: Option<Both>, add: Add) -> Result<bool> {
+        if let Some(mut both) = both {
+            let mut end = both.end.make_mut().map_writable()?;
+            mix(&mut end, &both.start.map_readable()?, both.part)?;
+            drop(end);
+            add(both.place, both.end)?;
+        }
+        Ok(true)
+    }
+}
+
+/// How a copy is written
+pub struct Copy<'a> {
+    pub to: &'a Path,
+    /// What it has to cover
+    pub screen: (u32, u32),
+    /// What GStreamer calls its pictures. They have 16 bits for each number.
+    pub format: &'a str,
+    pub encoder: &'a str,
+}
+
+/// So many pictures a second, if the video says that. And so many seconds of its end belong to its start as well, a whole
+/// number of pictures: then those of both are due together.
+pub fn overlap(video: &Video, seconds: f32) -> Result<(Option<f64>, f64)> {
     let length = video.length.seconds_f64();
     ensure!(length >= f64::from(SHORTEST), "It is too short");
-    let (width, height) = cover(video.size().context("It has no size")?, screen);
-    let what = format!("{FORMAT}, width={width}, height={height}");
     let rate = video.rate().filter(|rate| rate.numer() > 0);
     let rate = rate.map(|rate| f64::from(rate.numer()) / f64::from(rate.denom()));
+    let fade = f64::from(seconds).min(length / 4.0);
+    let whole = |rate: f64| (fade * rate).round().max(1.0) / rate;
+    Ok((rate, rate.map_or(fade, whole)))
+}
+
+/// Writes the video from its picture on, once around: its end goes over into its start, for `seconds`. Tells where in the
+/// video that is, or `None` if it should not go on.
+pub fn write(
+    file: &Path,
+    seconds: f32,
+    copy: &Copy,
+    over: &mut dyn Over,
+) -> Result<Option<ClockTime>> {
+    let video = Video::open(file, copy.format)?;
+    ensure!(video.square(), "Its pixels are no squares");
+    let (rate, fade) = overlap(&video, seconds)?;
+    let (width, height) = cover(video.size().context("It has no size")?, copy.screen);
+    let what = format!("{}, width={width}, height={height}", copy.format);
     drop(video);
 
     let video = Video::open(file, &what)?;
-    let mut fade = f64::from(fade).min(length / 4.0);
-    if let Some(rate) = rate {
-        fade = (fade * rate).round().max(1.0) / rate; // so the pictures of the end and the start are due together
-    }
     let fade = ClockTime::from_seconds_f64(fade);
     let near = ClockTime::from_seconds_f64(rate.map_or(0.001, |rate| 0.5 / rate));
     // Here the start of the video begins to come in.
     let turn = video.length - fade;
 
-    let (how, place) = its_picture(video.length);
+    let (how, place) = its_picture(file, video.length);
     video.go_to(how, place)?;
     let mut now = video.next_at()?;
     // The pictures in the fade are not there alone.
@@ -181,20 +246,21 @@ fn write(
     let (first, sample) = now.as_ref().context("There is no picture in it")?;
     let first = *first;
     let caps = sample.caps_owned().context("It has no format")?;
-    let output = Output::new(to, encoder, &caps)?;
-    let add = |place: ClockTime, mut picture: gst::Buffer| {
+    let output = Output::new(copy.to, copy.encoder, &caps)?;
+    let mut add = |place: ClockTime, mut picture: gst::Buffer| {
         let data = picture.make_mut();
         data.set_pts(place - first);
         data.set_dts(None);
         output.add(picture)
     };
+    let done = |place: ClockTime| (place - first).seconds_f64() / turn.seconds_f64();
 
     let mut start = None;
     while let Some((place, sample)) = now {
-        if !go_on()? {
+        if !over.go_on(done(place))? {
             return Ok(None);
         }
-        let mut picture = sample.buffer_owned().context("A picture is empty")?;
+        let picture = sample.buffer_owned().context("A picture is empty")?;
         drop(sample);
         if place + near >= turn {
             let inside = place.saturating_sub(turn);
@@ -209,21 +275,30 @@ fn write(
             while other.0 + near < inside {
                 *other = video.next_at()?.context("It ends too early")?;
             }
-            let other = other.1.buffer().context("A picture is empty")?;
-            let part = inside.seconds_f32() / fade.seconds_f32();
-            let mut mixed = picture.make_mut().map_writable()?;
-            mix(&mut mixed, &other.map_readable()?, part)?;
+            let both = Both {
+                place,
+                end: picture,
+                start: other.1.buffer().context("A picture is empty")?,
+                part: inside.seconds_f32() / fade.seconds_f32(),
+            };
+            if !over.next(Some(both), &mut add)? {
+                return Ok(None);
+            }
+        } else {
+            add(place, picture)?;
         }
-        add(place, picture)?;
         now = video.next_at()?;
     }
     drop(video);
+    if !over.next(None, &mut add)? {
+        return Ok(None);
+    }
     // Then the start alone, up to where the copy began
     let (video, _) = start.context("It is shorter than it says")?;
     while let Some((place, sample)) = video.next_at()?
         && place + near < first
     {
-        if !go_on()? {
+        if !over.go_on(done(turn + place))? {
             return Ok(None);
         }
         add(
@@ -231,7 +306,7 @@ fn write(
             sample.buffer_owned().context("A picture is empty")?,
         )?;
     }
-    Ok(output.finish(go_on)?.then_some(first))
+    Ok(output.finish(&mut || over.go_on(1.0))?.then_some(first))
 }
 
 /// Puts a part of the other picture into this one, from 0 to 1. They have 16 bits for each number.
@@ -257,7 +332,6 @@ fn mix(picture: &mut [u8], other: &[u8], part: f32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::player::Video;
-    use gst::prelude::*;
     use kosmicengine::Look;
     use std::fs;
 
@@ -377,12 +451,92 @@ mod tests {
     const ENCODER: &str =
         "videoconvert ! video/x-raw,format=I420_10LE ! x265enc option-string=crf=1";
 
+    fn fade_into(
+        file: &Path,
+        seconds: f32,
+        encoder: &str,
+        to: &Path,
+        go_on: bool,
+    ) -> Result<Option<ClockTime>> {
+        let copy = Copy {
+            to,
+            screen: SCREEN,
+            format: FORMAT,
+            encoder,
+        };
+        write(file, seconds, &copy, &mut Fade(|| Ok(go_on)))
+    }
+
+    /// Keeps what it gets and adds the pictures of the start all at once, like the AI.
+    #[derive(Default)]
+    struct Later {
+        kept: Vec<(ClockTime, gst::Buffer)>,
+        parts: Vec<f32>,
+        done: Vec<f64>,
+    }
+
+    impl Over for Later {
+        fn go_on(&mut self, done: f64) -> Result<bool> {
+            self.done.push(done);
+            Ok(true)
+        }
+
+        fn next(&mut self, both: Option<Both>, add: Add) -> Result<bool> {
+            if let Some(both) = &both {
+                self.parts.push(both.part);
+                let start = both.start.copy_deep()?;
+                self.kept.push((both.place, start));
+            }
+            if both.is_none() || self.kept.len() == 3 {
+                for (place, picture) in self.kept.drain(..) {
+                    add(place, picture)?;
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn pictures_between_can_come_later() {
+        let folder = Folder::new("later");
+        let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
+        ramp(&file);
+        let copy = Copy {
+            to: &to,
+            screen: SCREEN,
+            format: "format=Y444_10LE",
+            encoder: ENCODER,
+        };
+        let mut later = Later::default();
+        write(&file, 0.5, &copy, &mut later).unwrap();
+        let parts: Vec<_> = later
+            .parts
+            .iter()
+            .map(|part| (part * 10.0).round())
+            .collect();
+        assert_eq!(parts, [0.0, 2.0, 4.0, 6.0, 8.0]);
+        assert!(later.done.is_sorted() && later.done[0] == 0.0);
+        assert!(
+            later
+                .done
+                .last()
+                .is_some_and(|done| (0.9..=1.0).contains(done))
+        );
+        let video = Video::open(&to, "format=GRAY8").unwrap();
+        let mut seen = Vec::new();
+        while let Some(picture) = video.next().unwrap() {
+            let light = picture.map_readable().unwrap()[64 * 32 + 32];
+            seen.push(((f32::from(light) - 40.0) / 4.0).round() as usize);
+        }
+        assert_eq!(seen, (10..35).chain(0..10).collect::<Vec<_>>());
+    }
+
     #[test]
     fn the_copy_goes_around_with_the_end_in_the_start() {
         let folder = Folder::new("write");
         let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
         ramp(&file);
-        let first = write(&file, 0.5, SCREEN, ENCODER, &to, &mut || Ok(true)).unwrap();
+        let first = fade_into(&file, 0.5, ENCODER, &to, true).unwrap();
         assert_eq!(first, Some(ClockTime::from_seconds(1)));
         let video = Video::open(&to, "format=GRAY8").unwrap();
         assert_eq!(video.length.mseconds(), 3500);
@@ -416,7 +570,7 @@ mod tests {
         let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
         ramp(&file);
         // The picture is at 1.0 s. There is no more than a quarter for the fade.
-        let first = write(&file, 1.0, SCREEN, ENCODER, &to, &mut || Ok(true)).unwrap();
+        let first = fade_into(&file, 1.0, ENCODER, &to, true).unwrap();
         assert_eq!(first, Some(ClockTime::from_seconds(1)));
         assert_eq!(
             Video::open(&to, "format=GRAY8").unwrap().length.mseconds(),
@@ -429,10 +583,7 @@ mod tests {
         let folder = Folder::new("stop");
         let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
         ramp(&file);
-        assert_eq!(
-            write(&file, 0.5, SCREEN, ENCODER, &to, &mut || Ok(false)).unwrap(),
-            None
-        );
-        assert!(write(&file, 0.5, SCREEN, "nothing", &to, &mut || Ok(true)).is_err());
+        assert_eq!(fade_into(&file, 0.5, ENCODER, &to, false).unwrap(), None);
+        assert!(fade_into(&file, 0.5, "nothing", &to, true).is_err());
     }
 }

@@ -14,7 +14,7 @@ use cosmic::{
 };
 use kosmicengine::{Fit, Graphics, Look, Settings, Wallpaper, artist};
 
-use crate::{MINUTES, Message, Page, login_script, steam};
+use crate::{Extra, MINUTES, Message, Page, login_script, steam};
 
 const MINUTE_NAMES: [&str; 7] = [
     "1 minute",
@@ -52,7 +52,7 @@ impl Page {
                 .push_maybe((self.problem.as_ref()).map(|text| widget::warning(text.as_str())))
                 .push(card(rows(vec![self.change(wide), self.login_screen()])))
                 .push(card(self.wallpapers(chosen)))
-                .push_maybe(chosen.and_then(|chosen| self.smoother(chosen)).map(card))
+                .push_maybe(chosen.and_then(|chosen| self.extras(chosen)))
                 .push_maybe(chosen.map(|chosen| card(look(chosen, wide))))
                 .push(card(graphics(self.settings.graphics, wide)))
                 .push(widget::container(version).center_x(Length::Fill))
@@ -228,7 +228,8 @@ impl Page {
         let yes = self.asking.clone()?;
         let (what, id) = match &yes {
             Message::Remove(id) => ("", id),
-            Message::RemoveSmooth(id) => ("the smoother copy of ", id),
+            Message::RemoveCopy(Extra::Smooth, id) => ("the smoother copy of ", id),
+            Message::RemoveCopy(Extra::Around, id) => ("the loop of ", id),
             _ => return None,
         };
         let text = format!("Delete {what}{}?", self.wallpaper(id)?.name);
@@ -239,48 +240,79 @@ impl Page {
         Some(line(text, answers))
     }
 
-    /// More pictures a second for the chosen one, drawn by an AI. Without the AI, only a copy that is there already.
-    fn smoother(&self, chosen: &Wallpaper) -> Option<Element<'_, Message>> {
-        if let (Some(Message::RemoveSmooth(_)), Some(question)) = (&self.asking, self.question()) {
+    /// What an AI can make of the chosen one. Without the AI, only the copies that are there already.
+    fn extras(&self, chosen: &Wallpaper) -> Option<Element<'_, Message>> {
+        let all = [Extra::Smooth, Extra::Around];
+        let all: Vec<_> = (all.iter())
+            .filter_map(|extra| self.extra(*extra, chosen))
+            .collect();
+        (!all.is_empty()).then(|| card(rows(all)))
+    }
+
+    fn extra(&self, extra: Extra, chosen: &Wallpaper) -> Option<Element<'_, Message>> {
+        if let (Some(Message::RemoveCopy(which, _)), Some(question)) =
+            (&self.asking, self.question())
+            && *which == extra
+        {
             return Some(question);
         }
-        let copy = chosen.is_smooth() || chosen.smooth().exists();
+        let smooth = extra == Extra::Smooth;
+        let copy = extra.plays(chosen) || extra.copy(chosen).exists();
         if !chosen.moving || !copy && !artist().exists() {
             return None;
         }
         if copy {
-            let frames = chosen.frames.map(kosmicengine::frames);
+            let (name, more, off) = if smooth {
+                (
+                    "Smoother copy",
+                    chosen.frames.map(kosmicengine::frames),
+                    "With pictures in between that an AI drew. Switched off, the original is back",
+                )
+            } else {
+                (
+                    "Loop",
+                    Some("The end turns into the start".into()),
+                    "An AI drew how the end turns into the start. Switched off, it starts again like before",
+                )
+            };
             let label = widget::column::with_capacity(2)
-                .push(widget::text::body("Smoother copy"))
-                .push_maybe(frames.map(widget::text::caption))
+                .push(widget::text::body(name))
+                .push_maybe(more.map(widget::text::caption))
                 .width(Length::Fill);
             let remove = widget::button::icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press(ask(Message::RemoveSmooth(chosen.id.clone())));
-            let on = widget::toggler(chosen.is_smooth()).on_toggle(Message::Smooth);
+                .on_press(ask(Message::RemoveCopy(extra, chosen.id.clone())));
+            let on =
+                widget::toggler(extra.plays(chosen)).on_toggle(move |on| Message::Play(extra, on));
             return Some(
                 widget::row::with_capacity(3)
                     .push(label)
-                    .push(hint(
-                        on,
-                        "With pictures in between that an AI drew. Switched off, the original is back",
-                    ))
+                    .push(hint(on, off))
                     .push(hint(remove, "Delete the copy. The original stays"))
                     .align_y(Alignment::Center)
                     .spacing(cosmic::theme::spacing().space_xxs)
                     .into(),
             );
         }
+        let make = Message::Make(extra, chosen.id.clone());
         let making = self.settings.making.as_ref();
-        let ours = making.filter(|making| making.id == chosen.id);
+        let ours = making.filter(|making| making.id == chosen.id && making.around != smooth);
         if let Some(problem) = ours.and_then(|making| making.problem.as_ref()) {
-            let again = widget::button::text("Try again")
-                .on_press(Message::MakeSmoother(chosen.id.clone()));
-            return Some(line(format!("It did not get smoother: {problem}"), again));
+            let again = widget::button::text("Try again").on_press(make);
+            let what = if smooth {
+                "It did not get smoother"
+            } else {
+                "It has no loop"
+            };
+            return Some(line(format!("{what}: {problem}"), again));
         }
         // Until it says something itself, it is still starting.
         let goes_on = making.is_some_and(|making| making.process == 0 || making.goes_on());
         if let Some(making) = ours.filter(|_| goes_on) {
-            let mut text = String::from("Making it smoother");
+            let mut text = String::from(if smooth {
+                "Making it smoother"
+            } else {
+                "Creating the loop"
+            });
             if let Some(frames) = making.frames {
                 text += &format!(", {}", kosmicengine::frames(frames));
             }
@@ -296,12 +328,21 @@ impl Page {
                 "You can close this window. It waits while something is fullscreen",
             ));
         }
-        let make = widget::button::text("Make smoother")
-            .on_press_maybe((!goes_on).then(|| Message::MakeSmoother(chosen.id.clone())));
-        Some(hint(
-            line("More frames a second".into(), make),
-            "An AI draws the ones in between, as many as your screen can show. That takes minutes to hours, but only once",
-        ))
+        let (name, button, what) = if smooth {
+            (
+                "More frames a second",
+                "Make smoother",
+                "An AI draws the ones in between, as many as your screen can show. That takes minutes to hours, but only once",
+            )
+        } else {
+            (
+                "No jump where it starts again",
+                "Create loop",
+                "An AI draws how the end turns into the start. That takes a few minutes, but only once",
+            )
+        };
+        let button = widget::button::text(button).on_press_maybe((!goes_on).then_some(make));
+        Some(hint(line(name.into(), button), what))
     }
 
     /// All of them as pictures. The options below belong to the chosen one.
@@ -424,6 +465,9 @@ fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
     ];
     if wallpaper.moving {
         picture.push(slide("Speed", Look::SPEED, look.speed, |l, v| l.speed = v));
+    }
+    // What goes around has nothing to fade.
+    if wallpaper.moving && !wallpaper.is_around() {
         picture.push(hint(
             slider(
                 "Loop fade",
