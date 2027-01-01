@@ -1193,6 +1193,19 @@ fn source(file: &Path) -> Result<gst::Element> {
         let stream = values.get(2)?.get::<gst::Stream>().ok()?;
         Some(i32::from(stream.stream_type().contains(gst::StreamType::VIDEO)).to_value())
     });
+    // GStreamer 1.24 starts to read the file before its decoder is ready. If the processor is busy right then, what was read
+    // gets lost and nothing ever comes. This is called before it reads.
+    source.connect("source-setup", false, |values| {
+        for part in values[0].get::<gst::Bin>().ok()?.children() {
+            if part
+                .factory()
+                .is_some_and(|made| made.name() == "decodebin3")
+            {
+                let _ = part.set_state(gst::State::Paused);
+            }
+        }
+        None
+    });
     Ok(source)
 }
 
@@ -1570,6 +1583,34 @@ mod tests {
         let (pictures, heard) = three_turns(&video);
         assert_eq!(pictures, expected);
         assert_eq!(heard, 700); // it is 150 ms too early each time
+    }
+
+    #[test]
+    fn a_video_starts_while_the_processor_is_busy() {
+        gst::init().unwrap();
+        let source = source(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/loop.mp4")).unwrap();
+        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&source, &sink]).unwrap();
+        join(&source, sink.static_pad("sink").unwrap());
+        // The file is being read, and the thread that starts everything has to wait before it gets to the decoder. Other tests
+        // wait there too meanwhile.
+        let states = gst::DebugCategory::get("GST_STATES").unwrap();
+        gst::log::remove_default_log_function(); // the terminal should not get all of that
+        let log = gst::log::add_log_function(|_, _, _, _, _, object, message| {
+            let object = object.map(|object| object.to_string()).unwrap_or_default();
+            let what = message.get().unwrap_or_default();
+            if object.contains("decodebin3") && what.contains("desired next PAUSED") {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        states.set_threshold(gst::DebugLevel::Info);
+        let started = wait_for_picture(&pipeline, &pipeline.bus().unwrap());
+        states.reset_threshold();
+        gst::log::remove_log_function(log);
+        gst::log::add_log_function(gst::log::log_default);
+        pipeline.set_state(gst::State::Null).unwrap();
+        started.unwrap();
     }
 
     #[test]
