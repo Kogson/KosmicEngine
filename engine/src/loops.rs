@@ -16,7 +16,8 @@ use gst::{ClockTime, prelude::*};
 use kosmicengine::Wallpaper;
 
 use crate::{
-    fps::{Output, STEP, cover},
+    fps::{Output, cover},
+    job::STEP,
     player::{SHORTEST, Video, its_picture},
     screen::Screen,
 };

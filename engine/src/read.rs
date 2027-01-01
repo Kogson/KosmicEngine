@@ -12,8 +12,8 @@ use crate::player::Video;
 
 /// It looks at pictures of this size, in blocks.
 pub const SMALL: (usize, usize) = (960, 540);
-const BLOCK: usize = 30;
-const SOFT: f32 = 1.2;
+pub const BLOCK: usize = 30;
+pub const SOFT: f32 = 1.2;
 /// How far a picture moved is what so many of its blocks did, those that moved most.
 const MOST: usize = 60;
 
@@ -777,7 +777,7 @@ mod tests {
     use image::{Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
 
     use super::*;
-    use crate::{fps::Folder, player};
+    use crate::{artist::Folder, player};
 
     const WIDTH: usize = 120;
 

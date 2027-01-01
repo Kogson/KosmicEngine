@@ -4,10 +4,9 @@
 
 use std::{
     fs,
-    io::BufWriter,
     mem::ManuallyDrop,
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -15,27 +14,23 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cosmic_config::{Config, ConfigGet, ConfigSet};
 use gst::prelude::*;
-use image::{
-    ExtendedColorType, ImageEncoder,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
-};
 use kosmicengine::{Making, Wallpaper, artist};
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::{player::Video, read::loops, screen::Screen};
+use crate::{
+    artist::{Folder, MODEL, name, reason, save},
+    job::STEP,
+    player::Video,
+    read::loops,
+    screen::Screen,
+};
 
-/// Newer ones and slower ways to use them come a bit closer to pictures that they did not get to see. But then everything
-/// rests for a moment at every real picture, or the ones in between are softer.
-const MODEL: &str = "rife-v4.18";
 /// The first look is at small pictures, in blocks.
 const SMALL: (usize, usize) = (960, 540);
 const BLOCK: usize = 20;
 /// 10 bits, or skies and fog get stripes. This takes longer than the AI, but only once.
 pub const ENCODER: &str = "videoconvert dither=none ! video/x-raw, format=I420_10LE \
                            ! x265enc speed-preset=slower option-string=crf=15";
-/// How often it looks whether it should go on
-pub const STEP: Duration = Duration::from_millis(500);
-
 /// What a first look at a picture tells
 #[derive(Clone, Copy, Default)]
 struct Glance {
@@ -417,23 +412,6 @@ impl Writer {
     }
 }
 
-/// A folder that is gone afterwards, however it ends
-pub struct Folder(pub PathBuf);
-
-impl Folder {
-    pub fn new(path: PathBuf) -> Result<Self> {
-        let _ = fs::remove_dir_all(&path); // from a time when the PC was switched off
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Makes the copy of one wallpaper. The window can be closed meanwhile, it follows over the settings.
 pub struct Job {
     pub config: Config,
@@ -461,11 +439,6 @@ pub fn notify(what: &str, more: &str) {
         .args(["--app-name=KosmicEngine", "--icon=video-x-generic", "--"])
         .args([what, more])
         .status();
-}
-
-/// The name that the AI wants for a picture
-pub fn name(folder: &Path, picture: usize) -> PathBuf {
-    folder.join(format!("{picture:08}.png"))
 }
 
 /// It should end before it is done.
@@ -803,14 +776,6 @@ impl Job {
     }
 }
 
-/// The last thing it said, apart from what it tells about the graphics card
-fn reason(log: &str) -> &str {
-    let mut lines = log.lines().rev().map(str::trim);
-    lines
-        .find(|line| !line.is_empty() && !line.starts_with('['))
-        .unwrap_or("it crashed")
-}
-
 /// How a video stores its colors: as brightness and two differences to it. The AI wants red, green and blue. GStreamer is up
 /// to three of 255 steps off on the way there, and what it adds on the way back does not make that good.
 #[derive(Clone, Debug, PartialEq)]
@@ -881,13 +846,6 @@ impl Colors {
         }
         planes
     }
-}
-
-/// Fast to write and read, because it is gone soon.
-pub fn save(picture: &[u8], size: (u32, u32), to: &Path) -> Result<()> {
-    let file = BufWriter::new(fs::File::create(to)?);
-    let png = PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub);
-    Ok(png.write_image(picture, size.0, size.1, ExtendedColorType::Rgb8)?)
 }
 
 #[cfg(test)]
@@ -1047,16 +1005,6 @@ mod tests {
         let full = Colors::new(&"1:4:0:0".parse().unwrap());
         assert_eq!(full.rgb(&[0, 128, 128]), [0, 0, 0]);
         assert_eq!(full.rgb(&[255, 128, 128]), [255, 255, 255]);
-    }
-
-    #[test]
-    fn the_reason_is_not_the_name_of_the_card() {
-        let card = "[0 a graphics card]  fp16=1\n";
-        assert_eq!(
-            reason(&format!("{card}vkAllocateMemory failed\n\n{card}")),
-            "vkAllocateMemory failed"
-        );
-        assert_eq!(reason(card), "it crashed");
     }
 
     /// Prints what it finds in a list of `change step sharp`.

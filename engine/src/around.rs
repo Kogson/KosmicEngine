@@ -14,7 +14,8 @@ use gst::ClockTime;
 use kosmicengine::Wallpaper;
 
 use crate::{
-    fps::{Colors, ENCODER, Folder, Job, Stopped, cover, name, notify, save},
+    artist::{Folder, name, save},
+    fps::{Colors, ENCODER, Job, Stopped, cover, notify},
     loops::{Add, Both, Copy, FORMAT, Over, Way, write},
     player::{SHORTEST, Video},
     read,

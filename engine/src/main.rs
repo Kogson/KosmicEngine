@@ -3,7 +3,11 @@
 //! The wallpaper service: shows a wallpaper behind the windows, and goes on to the next one when its time is over.
 
 mod around;
+#[expect(dead_code, reason = "AI improve comes next")]
+mod artist;
 mod fps;
+#[expect(dead_code, reason = "AI improve comes next")]
+mod job;
 mod loops;
 mod player;
 mod read;
