@@ -984,6 +984,9 @@ pub struct Video {
     pub length: gst::ClockTime,
 }
 
+/// What reads videos only gets what nobody else needs of the processor.
+const PATIENT: gst::ClockTime = gst::ClockTime::from_seconds(120);
+
 impl Video {
     /// `what` says how the pictures should be, like `format=Y444, width=640`.
     pub fn open(file: &Path, what: &str) -> Result<Self> {
@@ -991,6 +994,7 @@ impl Video {
         let source = source(file)?;
         let convert = gst::ElementFactory::make("videoconvert")
             .property("n-threads", 4_u32)
+            .property_from_str("dither", "none") // it adds noise to 10 bits too
             .build()?;
         let scale = gst::ElementFactory::make("videoscale")
             .property_from_str("method", "lanczos")
@@ -1017,7 +1021,7 @@ impl Video {
             sink,
             length: gst::ClockTime::ZERO,
         };
-        wait_for_picture(&video.pipeline, &video.bus)?;
+        wait(&video.pipeline, &video.bus, PATIENT)?;
         let length = video.pipeline.query_duration::<gst::ClockTime>();
         video.length = length.context("It has no length")?;
         video.pipeline.set_state(gst::State::Playing)?;
@@ -1041,7 +1045,7 @@ impl Video {
     }
 
     fn sample(&self) -> Result<Option<gst::Sample>> {
-        let sample = (self.sink).try_pull_sample(gst::ClockTime::from_seconds(20));
+        let sample = (self.sink).try_pull_sample(PATIENT);
         if sample.is_some() {
             return Ok(sample);
         }
@@ -1163,9 +1167,13 @@ pub fn film(gif: &Path, to: &Path) -> Result<()> {
 
 /// Until there is something to show, or it is clear that there never will be
 fn wait_for_picture(pipeline: &gst::Pipeline, bus: &gst::Bus) -> Result<()> {
+    wait(pipeline, bus, gst::ClockTime::from_seconds(10))
+}
+
+fn wait(pipeline: &gst::Pipeline, bus: &gst::Bus, time: gst::ClockTime) -> Result<()> {
     let _ = pipeline.set_state(gst::State::Paused); // if that fails, the reason comes over the bus
     let ready = bus.timed_pop_filtered(
-        gst::ClockTime::from_seconds(10),
+        time,
         &[gst::MessageType::AsyncDone, gst::MessageType::Error],
     );
     match ready.as_ref().map(|message| message.view()) {

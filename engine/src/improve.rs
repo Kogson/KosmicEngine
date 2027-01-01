@@ -14,15 +14,12 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use cosmic_config::{ConfigGet, ConfigSet};
-use image::{
-    RgbImage,
-    imageops::{FilterType, resize},
-};
+use image::RgbImage;
 use kosmicengine::{Wallpaper, frames, workshop};
 
 use crate::{
     artist::{Artist, Drawing, Folder, Moment},
-    colors::{Colors, eight, lost, whole},
+    colors::{Colors, eight, lost, smaller, whole},
     job::{Job, Stopped, at_once},
     loops::{Output, cover, mix},
     player::{Video, its_picture},
@@ -34,11 +31,8 @@ use crate::{
 const ENOUGH: f64 = 0.95;
 /// A moment so near to a real picture is that picture.
 const NEAR: f64 = 0.01;
-/// The pictures of the video and of the copy. The AI wants all colors for every pixel.
-const TEN: &str = "format=Y444_10LE";
-/// 10 bits, or skies and fog get stripes. What takes even longer is hardly closer to the pictures.
-const ENCODER: &str = "videoconvert dither=none ! video/x-raw, format=I420_10LE \
-                       ! x265enc speed-preset=slow option-string=crf=14";
+/// What takes even longer is hardly closer to the pictures.
+const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14";
 /// It looks for a loop in small pictures, and then draws the best ones once more in full size.
 const SMALL: (u32, u32) = (640, 360);
 const BEST: usize = 3;
@@ -259,7 +253,7 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
         colors,
         size,
     };
-    let mut source = video.source(TEN, size)?;
+    let mut source = video.source()?;
     for picture in samples.as_flattened() {
         video.give(&mut artist, &mut source, *picture)?;
     }
@@ -289,6 +283,7 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     });
     let way: Vec<usize> = way.map(|(at, _)| at).collect();
     let way = way.first().map_or(0, |first| *first)..way.last().map_or(0, |last| last + 1);
+    println!("Its pictures {way:?} lead from the end to the start");
     let (still, smooth) = check(job, &part, &shown, rate, way, &|so_far| {
         share.done(3, so_far)
     })?;
@@ -364,11 +359,13 @@ fn samples(film: &Film, steps: &[Step]) -> Vec<[usize; 2]> {
 }
 
 impl Original {
-    fn source(&self, format: &str, (width, height): (u32, u32)) -> Result<Source<'_>> {
-        let what = format!("{format}, width={width}, height={height}");
+    fn source(&self) -> Result<Source<'_>> {
+        let (width, height) = self.size;
+        // As many bits as the file has
+        let what = format!("format={{ I420, I420_10LE }}, width={width}, height={height}");
         Ok(Source {
             video: Video::open(&self.file, &what)?,
-            steps: &self.steps,
+            of: self,
             next: 0,
         })
     }
@@ -378,7 +375,8 @@ impl Original {
             return Ok(());
         }
         let ten = source.picture(picture)?;
-        artist.give(picture, &image(self.colors.rgb(&eight(&ten)), self.size)?)
+        let rgb = self.colors.rgb(&ten, self.size.0 as usize);
+        artist.give(picture, &image(rgb, self.size)?)
     }
 
     /// Which one of the film COSMIC shows
@@ -401,7 +399,7 @@ fn image(rgb: Vec<u8>, (width, height): (u32, u32)) -> Result<RgbImage> {
 /// Gives the pictures of a video by their numbers.
 struct Source<'a> {
     video: Video,
-    steps: &'a [Step],
+    of: &'a Original,
     /// The number of the one that comes next
     next: usize,
 }
@@ -410,9 +408,9 @@ impl Source<'_> {
     fn picture(&mut self, number: usize) -> Result<Vec<u8>> {
         /// To one that comes later than that it is faster to jump.
         const SOON: usize = 120;
-        let place = self.steps[number].place;
-        let before = number.saturating_sub(1);
-        let near = place.saturating_sub(self.steps[before].place) / 2;
+        let steps = &self.of.steps;
+        let place = steps[number].place;
+        let near = place.saturating_sub(steps[number.saturating_sub(1)].place) / 2;
         if !(self.next..self.next + SOON).contains(&number) {
             self.video.go_to(gst::SeekFlags::ACCURATE, place)?;
         }
@@ -421,8 +419,7 @@ impl Source<'_> {
             let (now, sample) = next.context("It is shorter than before")?;
             if now + near >= place {
                 self.next = number + 1;
-                let picture = sample.buffer().context("A picture is empty")?;
-                return Ok(picture.map_readable()?.to_vec());
+                return self.of.colors.ten(&sample);
             }
         }
     }
@@ -440,28 +437,32 @@ fn find(
     let (film, colors) = (&video.film, &video.colors);
     let (all, small) = (film.pictures.len(), cover(video.size, SMALL));
     let count = needed(all, film.rate);
-    let mut source = video.source("format=Y444", small)?;
-    let mut read = |pictures: Range<usize>| -> Result<Vec<Vec<u8>>> {
-        let mut read: Vec<Vec<u8>> = Vec::new();
-        for at in pictures.clone() {
-            job.go_on(done(0.0))?;
-            // One that stands still is there twice.
-            let again = at > pictures.start && film.pictures[at] == film.pictures[at - 1];
-            let last = read.last().filter(|_| again).cloned();
-            read.push(last.map_or_else(|| source.picture(film.pictures[at]), Ok)?);
+    let mut source = video.source()?;
+    let mut read = |pictures: Range<usize>, so_far: f64| -> Result<Vec<Vec<u8>>> {
+        let mut read = Vec::new();
+        for some in film.pictures[pictures].chunks(AT_ONCE) {
+            job.go_on(done(so_far + 0.15 * read.len() as f64 / count as f64))?;
+            let mut large: Vec<Vec<u8>> = Vec::new();
+            for (at, number) in some.iter().enumerate() {
+                // One that stands still is there twice.
+                let again = at > 0 && some[at - 1] == *number;
+                let last = large.last().filter(|_| again).cloned();
+                large.push(last.map_or_else(|| source.picture(*number), Ok)?);
+            }
+            for picture in at_once(&large, |ten| smaller(ten, video.size, small)) {
+                read.push(picture?);
+            }
         }
         Ok(read)
     };
-    let start = read(0..count)?;
-    let mut end = read(all - count..all)?;
+    let start = read(0..count, 0.0)?;
+    let mut end = read(all - count..all, 0.15)?;
     end.reverse();
-    let light = |film: &[Vec<u8>]| -> Vec<Vec<u8>> {
-        let light = film
-            .iter()
-            .map(|planes| planes[..planes.len() / 3].to_vec());
-        light.collect()
-    };
-    let (end_light, start_light) = (light(&end), light(&start));
+    let light = |ten: &Vec<u8>| eight(&ten[..ten.len() / 3 * 2]);
+    let (end_light, start_light): (Vec<_>, Vec<_>) = (
+        end.iter().map(light).collect(),
+        start.iter().map(light).collect(),
+    );
     let (ends, starts) = (slices(&end_light), slices(&start_light));
     let choices = choices(&ends, &starts, all, film.rate);
 
@@ -475,14 +476,19 @@ fn find(
         let (from, to) = (choice.end * 2, choice.start * 2 + 1);
         for (number, planes) in [(from, &end[choice.end]), (to, &start[choice.start])] {
             if !artist.has(number) {
-                artist.give(number, &image(colors.rgb(planes), small)?)?;
+                let rgb = colors.rgb(planes, small.0 as usize);
+                artist.give(number, &image(rgb, small)?)?;
             }
         }
         wanted.extend(way(from, to, steps));
     }
-    let light = |rgb: &RgbImage| eight(&colors.planes(rgb)[..rgb.len() / 3 * 2]);
-    let drawn = artist.pictures(job, &wanted, &|so_far| done(so_far * 0.4))?;
-    let mut drawn = drawn.iter().map(light);
+    let light = |rgb: &RgbImage| -> Result<Vec<u8>> {
+        let ten = colors.planes(rgb, rgb.width() as usize);
+        Ok(light(&smaller(&ten, rgb.dimensions(), small)?))
+    };
+    let drawn = artist.pictures(job, &wanted, &|so_far| done(0.3 + so_far * 0.2))?;
+    let drawn: Result<Vec<Vec<u8>>> = at_once(&drawn, light).into_iter().collect();
+    let mut drawn = drawn?.into_iter();
     let ways = choices.iter().map(|choice| match choice.kind {
         Kind::Drawn(steps) => drawn.by_ref().take(steps - 1).collect(),
         Kind::Fade(_) => choice.mixed(&ends, &starts),
@@ -502,7 +508,7 @@ fn find(
     let mut best: Option<(f32, Ring)> = None;
     let (mut drawn, mut faded) = (0, 0);
     artist.forget(|_| false)?;
-    let mut source = video.source(TEN, video.size)?;
+    let mut source = video.source()?;
     for at in order {
         let (choice, way) = &ways[at];
         let (first, last) = (choice.start, all - 1 - choice.end);
@@ -523,11 +529,10 @@ fn find(
                 video.give(artist, &mut source, from)?;
                 video.give(artist, &mut source, to)?;
                 let wanted: Vec<Moment> = self::way(from, to, gap.round() as usize).collect();
-                let so_far = 0.4 + 0.6 * drawn as f64 / BEST as f64;
+                let so_far = 0.5 + 0.5 * drawn as f64 / BEST as f64;
                 let way = artist.pictures(job, &wanted, &|_| done(so_far))?;
-                let way = at_once(&way, |picture| {
-                    light(&resize(picture, small.0, small.1, FilterType::Lanczos3))
-                });
+                let way: Result<Vec<Vec<u8>>> = at_once(&way, light).into_iter().collect();
+                let way = way?;
                 (seen(&before, &slices(&way), &after, width), gap)
             }
             _ => continue,
@@ -575,7 +580,7 @@ fn draw(
     let all = shown.len() as f64 * 2.0;
     let done = |drawn: f64, written: usize| done((drawn + written as f64) / all);
     let mut writer = Writer::new(video, rate, to)?;
-    let mut source = video.source(TEN, video.size)?;
+    let mut source = video.source()?;
     let mut drawn = 0.0;
     let mut give = |job: &mut Job, artist: &mut Artist, some: &[Shown], so_far| -> Result<()> {
         let both = moments(some).flat_map(|moment| [moment.from, moment.to]);
@@ -646,7 +651,7 @@ impl<'a> Writer<'a> {
     fn new(video: &'a Original, rate: f64, to: &Path) -> Result<Self> {
         let framerate = gst::Fraction::approximate_f64(rate).context("Its rate is strange")?;
         let caps = gst::Caps::builder("video/x-raw")
-            .field("format", "Y444_10LE")
+            .field("format", "I420_10LE") // or skies and fog get stripes
             .field("colorimetry", &video.colors.name)
             .field("width", i32::try_from(video.size.0)?)
             .field("height", i32::try_from(video.size.1)?)
@@ -739,7 +744,7 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if source.is_none() {
-                    *source = Some(self.video.source(TEN, self.video.size)?);
+                    *source = Some(self.video.source()?);
                 }
                 let source = source.as_mut().context("There is no video")?;
                 let real = Real {
@@ -755,7 +760,8 @@ impl<'a> Writer<'a> {
             .collect();
         let bare: Vec<usize> = bare.into_iter().collect();
         let (real, colors) = (&self.real, &self.video.colors);
-        let all = at_once(&bare, |picture| lost(colors, &real[picture].ten));
+        let width = self.video.size.0 as usize;
+        let all = at_once(&bare, |picture| lost(colors, &real[picture].ten, width));
         for (picture, lost) in bare.iter().zip(all) {
             if let Some(real) = self.real.get_mut(picture) {
                 real.lost = lost;
@@ -1029,6 +1035,67 @@ mod tests {
         assert_eq!(goal(even(10), 180.0).1, 180.0);
         assert_eq!(goal(even(10), 25.0).1, 24.0);
         assert_eq!(goal(even(10), 30.0).1, 30.0);
+    }
+
+    #[test]
+    fn a_picture_comes_out_as_it_is_in_the_file() {
+        gst::init().unwrap();
+        let folder =
+            std::env::temp_dir().join(format!("kosmicengine-exact-{}", std::process::id()));
+        let folder = Folder::new(folder).unwrap();
+        let (wide, high) = (68, 36); // half of 68 is no multiple of 4, so GStreamer fills up the rows of 8 bits
+        for (format, bytes) in [("I420", 1), ("I420_10LE", 2)] {
+            let file = folder.0.join(format!("{format}.mp4"));
+            let caps = format!(
+                "video/x-raw, format={format}, width={wide}, height={high}, framerate=10/1, colorimetry=bt709"
+            );
+            let lossless = "x265enc option-string=lossless=1";
+            let output = Output::new(&file, lossless, &caps.parse().unwrap()).unwrap();
+            // No color is there twice beside itself.
+            let number = |at: usize| 16 + (at * 37 % 220) as u16;
+            let mut ten: Vec<u8> = Vec::new();
+            let mut picture = Vec::new();
+            let mut at = 0;
+            for (wide, high) in [(wide, high), (wide / 2, high / 2), (wide / 2, high / 2)] {
+                for _ in 0..high {
+                    for _ in 0..wide {
+                        at += 1;
+                        ten.extend((number(at) * 4).to_le_bytes());
+                        let number = if bytes == 1 {
+                            number(at)
+                        } else {
+                            number(at) * 4
+                        };
+                        picture.extend(&number.to_le_bytes()[..bytes]);
+                    }
+                    picture.resize(picture.len().next_multiple_of(4), 0);
+                }
+            }
+            for at in 0..5 {
+                let mut buffer = gst::Buffer::from_mut_slice(picture.clone());
+                let time = gst::ClockTime::from_mseconds(100);
+                let data = buffer.get_mut().unwrap();
+                data.set_pts(time * at);
+                data.set_duration(time);
+                output.add(buffer).unwrap();
+            }
+            assert!(output.finish(&mut || Ok(true)).unwrap());
+
+            let video = read::open(&file).unwrap();
+            let steps = read::look(&video, 1, &mut |_| Ok(())).unwrap();
+            let colors = Colors::new(&video.colors().unwrap());
+            let video = Original {
+                file,
+                film: read::film(&steps, video.rate(), 0.5),
+                steps,
+                colors,
+                size: (wide, high),
+            };
+            let now = video.source().unwrap().picture(2).unwrap();
+            assert_eq!(now.len(), ten.len(), "{format}");
+            let off = now.iter().zip(&ten).filter(|(now, old)| now != old).count();
+            assert_eq!(off, 0, "{format}");
+        }
     }
 
     #[test]
