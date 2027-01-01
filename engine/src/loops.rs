@@ -204,12 +204,6 @@ pub struct Copy<'a> {
     pub encoder: &'a str,
 }
 
-/// So many pictures a second, if the video says that
-pub fn rate(video: &Video) -> Option<f64> {
-    let rate = video.rate().filter(|rate| rate.numer() > 0)?;
-    Some(f64::from(rate.numer()) / f64::from(rate.denom()))
-}
-
 /// Where a copy leaves the end of its video, and how it gets to the start
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Way {
@@ -233,7 +227,7 @@ impl Way {
         Ok(Self {
             start: ClockTime::ZERO,
             end: video.length,
-            fade: ClockTime::from_seconds_f64(rate(video).map_or(fade, whole)),
+            fade: ClockTime::from_seconds_f64(video.rate().map_or(fade, whole)),
             between: 0,
         })
     }
@@ -249,7 +243,9 @@ pub fn write(
 ) -> Result<Option<ClockTime>> {
     let video = Video::open(file, copy.format)?;
     ensure!(video.square(), "Its pixels are no squares");
-    let step = rate(&video).map(|rate| ClockTime::from_seconds_f64(1.0 / rate));
+    let step = video
+        .rate()
+        .map(|rate| ClockTime::from_seconds_f64(1.0 / rate));
     let (width, height) = cover(video.size().context("It has no size")?, copy.screen);
     let what = format!("{}, width={width}, height={height}", copy.format);
     drop(video);

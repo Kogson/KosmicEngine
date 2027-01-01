@@ -1,0 +1,1197 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Reads a video by what moves in it: which of its pictures are really different, when each of them was filmed, and whether
+//! it goes on at its start.
+
+use std::{ops::Range, path::Path};
+
+use anyhow::{Context, Result, bail, ensure};
+use gst::ClockTime;
+
+use crate::player::Video;
+
+/// It looks at pictures of this size, in blocks.
+pub const SMALL: (usize, usize) = (960, 540);
+const BLOCK: usize = 30;
+const SOFT: f32 = 1.2;
+/// How far a picture moved is what so many of its blocks did, those that moved most.
+const MOST: usize = 60;
+
+/// What is different in a picture of a video than in the one before it
+#[derive(Clone, Default)]
+pub struct Step {
+    /// When it comes in the file
+    pub place: ClockTime,
+    /// How far every block moved, in pixels of a small picture
+    pub moved: Vec<[f32; 2]>,
+    /// How far the ones moved that moved most
+    pub far: f32,
+    /// How much brighter or darker the block got that changed most, and the whole picture on average
+    pub change: f32,
+    pub all: f32,
+    /// The same with the noise of compressing in it
+    pub raw: f32,
+    pub sharp: f32,
+    /// How bright every block is
+    pub light: Vec<f32>,
+}
+
+/// The video as `look` wants it
+pub fn open(file: &Path) -> Result<Video> {
+    let small = format!("format=GRAY8, width={}, height={}", SMALL.0, SMALL.1);
+    Video::open(file, &small)
+}
+
+/// Compares every picture of a video with the one before it, and the first one with the last one. Only one of `every` so many
+/// counts. `seen` is asked at every one whether to go on.
+pub fn look(
+    video: &Video,
+    every: usize,
+    seen: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    let (mut first, mut before): (Option<Picture>, Option<Picture>) = (None, None);
+    let mut at = 0;
+    while let Some((place, sample)) = video.next_at()? {
+        at += 1;
+        if (at - 1) % every != 0 {
+            continue;
+        }
+        let now = Picture::new(&sample)?;
+        let mut step = before
+            .as_ref()
+            .map_or_else(Step::default, |before| now.after(before));
+        step.place = place;
+        steps.push(step);
+        if let Some(old) = before.replace(now)
+            && first.is_none()
+        {
+            first = Some(old);
+        }
+        seen(steps.len())?;
+    }
+    if let Some(last) = &before {
+        let first = first.as_ref().unwrap_or(last);
+        steps[0] = Step {
+            place: steps[0].place,
+            ..first.after(last)
+        };
+    }
+    Ok(steps)
+}
+
+/// Whether a video goes on at its start without a jump. Only looks at both ends of it. One that does would only get blurry from
+/// a loop fade.
+pub fn loops(file: &Path) -> Result<bool> {
+    let video = open(file)?;
+    let near = near(video.rate().unwrap_or(60.0));
+    let next = || -> Result<Option<Picture>> {
+        let picture = video.next_at()?;
+        picture.map(|(_, sample)| Picture::new(&sample)).transpose()
+    };
+    let mut start = Vec::new();
+    while start.len() <= near
+        && let Some(picture) = next()?
+    {
+        start.push(picture);
+    }
+    let near_end = video.length.saturating_sub(ClockTime::from_mseconds(500));
+    video.go_to(gst::SeekFlags::ACCURATE, near_end)?;
+    let mut end = Vec::new();
+    while let Some(picture) = next()? {
+        end.push(picture);
+    }
+    let end = &end[end.len().saturating_sub(near + 1)..];
+    let (Some(first), Some(last)) = (start.first(), end.last()) else {
+        bail!("There is no picture in it");
+    };
+    let steps = start.windows(2).chain(end.windows(2));
+    let steps = steps.map(|two| two[1].after(&two[0]));
+    let steps: Vec<Step> = [first.after(last)].into_iter().chain(steps).collect();
+    Ok(goes_on(&steps, 0..1, near))
+}
+
+/// A picture as they are compared
+struct Picture {
+    gray: Vec<u8>,
+    soft: Soft,
+}
+
+impl Picture {
+    fn new(sample: &gst::Sample) -> Result<Self> {
+        let gray = sample.buffer().context("A picture is empty")?;
+        let gray = gray.map_readable()?.to_vec();
+        ensure!(
+            gray.len() == SMALL.0 * SMALL.1,
+            "A picture has another size"
+        );
+        Ok(Self {
+            soft: Soft::new(&gray, SMALL.0, SOFT),
+            gray,
+        })
+    }
+
+    fn after(&self, before: &Self) -> Step {
+        let (width, height) = SMALL;
+        let across = width / BLOCK;
+        // How bright every block is, and how much of that is new. Blurred pictures have no noise of compressing.
+        let mut blocks = vec![[0.0_f32; 2]; across * (height / BLOCK)];
+        let (light, old) = (&self.soft.light, &before.soft.light);
+        for (y, (now, old)) in light.chunks(width).zip(old.chunks(width)).enumerate() {
+            let parts = now.chunks(BLOCK).zip(old.chunks(BLOCK));
+            for (block, (now, old)) in blocks[y / BLOCK * across..].iter_mut().zip(parts) {
+                block[0] += now.iter().sum::<f32>();
+                block[1] += now.iter().zip(old).map(|(a, b)| (a - b).abs()).sum::<f32>();
+            }
+        }
+        let size = (BLOCK * BLOCK) as f32;
+        let changes = blocks.iter().map(|block| block[1] / size);
+
+        let pixels = self.gray.iter().zip(&before.gray);
+        let raw = pixels.map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>();
+        let mut edges = 0;
+        for y in (1..height - 1).step_by(2) {
+            let row = |y: usize| &self.gray[y * width..][..width];
+            let (up, here, down) = (row(y - 1), row(y), row(y + 1));
+            let edge = |x: usize| {
+                let light = |row: &[u8], x: usize| i32::from(row[x]);
+                let near = light(here, x - 1) + light(here, x + 1) + light(up, x) + light(down, x);
+                (4 * light(here, x) - near).unsigned_abs()
+            };
+            edges += (1..width - 1).map(edge).sum::<u32>();
+        }
+
+        let moved = moved(&before.soft, &self.soft, BLOCK);
+        let mut far: Vec<f32> = moved.iter().map(|[x, y]| x.hypot(*y)).collect();
+        far.sort_by(|one, two| two.total_cmp(one));
+        Step {
+            place: ClockTime::ZERO,
+            far: far[..MOST].iter().sum::<f32>() / MOST as f32,
+            moved,
+            change: changes.clone().fold(0.0, f32::max),
+            all: changes.sum::<f32>() / blocks.len() as f32,
+            raw: raw as f32 / (width * height) as f32,
+            sharp: edges as f32 / (width * height / 2) as f32,
+            light: blocks.iter().map(|block| block[0] / size).collect(),
+        }
+    }
+}
+
+/// The pictures of a video that are really different. Many with 60 pictures a second have only 24 of them, and show each of
+/// them two or three times.
+#[derive(Debug, Default)]
+pub struct Film {
+    /// Their numbers in the file. One that stands still for longer is there twice.
+    pub pictures: Vec<usize>,
+    /// When each of them was filmed, in steps: usually one from each to the next
+    pub times: Vec<f64>,
+    /// So many steps there are in a second.
+    pub rate: f64,
+    /// At which step the first one comes again, if the video goes on there
+    pub around: Option<f64>,
+    /// After these of them comes something else, with nothing in between.
+    pub cuts: Vec<usize>,
+}
+
+/// What it finds in a file, for trying it out
+pub fn tell(file: &Path) -> Result<String> {
+    let video = open(file)?;
+    let steps = look(&video, 1, &mut |_| Ok(()))?;
+    let (rate, length) = (video.rate(), video.length.seconds_f64());
+    let film = film(&steps, rate, length);
+    let mut gaps: Vec<f64> = film.times.windows(2).map(|two| two[1] - two[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let gap = |part: usize| gaps.get(gaps.len() * part / 20).copied().unwrap_or(1.0);
+    Ok(format!(
+        "{} pictures in {length:.2} s, {} of them real: {:.2} a second, {:.2} to {:.2} steps apart\n{}, {} cuts",
+        steps.len(),
+        film.pictures.len(),
+        film.rate,
+        gap(1),
+        gap(19),
+        film.around
+            .map_or("It does not loop".into(), |steps| format!(
+                "It loops after {steps:.2} steps"
+            )),
+        film.cuts.len(),
+    ))
+}
+
+/// How many pictures a second films have, and what people draw or render
+const FILMS: [f64; 15] = [
+    10.0, 12.0, 12.5, 15.0, 16.0, 18.0, 20.0, 24.0, 25.0, 30.0, 36.0, 48.0, 50.0, 60.0, 72.0,
+];
+/// So much of what is usual around it has to be new in a picture, or it is the one from before.
+const NEW: f32 = 0.3;
+/// Less than that is no movement (in pixels), and no change of brightness.
+const SLOW: f32 = 0.02;
+const FAINT: f32 = 1.0;
+/// If more than this does not fit into any rhythm, there is none.
+const MISFITS: f32 = 0.05;
+/// One that stays for so many steps stands still. Shorter ones only mean that some are missing.
+const STAYS: f64 = 2.5;
+
+/// Finds the film in a video. `rate` is how many pictures a second the file says it has, and `length` is in seconds.
+pub fn film(steps: &[Step], rate: Option<f64>, length: f64) -> Film {
+    let file = rate.unwrap_or(steps.len() as f64 / length);
+    if steps.len() < 2 {
+        return Film {
+            pictures: (0..steps.len()).collect(),
+            times: vec![0.0; steps.len()],
+            rate: file,
+            ..Film::default()
+        };
+    }
+    let news = news(steps, file);
+    let even = (0..steps.len()).all(|at| (second(steps, at) * file - at as f64).abs() < 0.5);
+    let mut film = (even.then(|| rhythm(&news, file)).flatten()).map_or_else(
+        || as_they_come(steps, &news, length),
+        |film| filmed(steps, film),
+    );
+    film.leave_out_repeats(&news);
+    if !goes_on(steps, 0..1, near(file)) {
+        film.around = None;
+    } else if again(&news[0]) && film.pictures.len() > 1 {
+        // The last one is the first one again.
+        film.pictures.pop();
+        film.around = film.times.pop();
+    }
+    film.cuts = cuts(steps, &film.pictures);
+    film.times = true_times(&film.ways(steps), &film.times, film.around);
+    film
+}
+
+/// When a picture comes, in seconds after the first one
+fn second(steps: &[Step], at: usize) -> f64 {
+    (steps[at].place.saturating_sub(steps[0].place)).seconds_f64()
+}
+
+/// When each picture was really filmed, in steps like `times`: how far everything had moved by then tells where it lies between
+/// its neighbours. Many videos were made of others with another rhythm, and then nothing moves evenly in them. The times stay
+/// as they are if that does not get better.
+fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec<f64> {
+    /// So many blocks have to say something.
+    const ENOUGH: usize = 20;
+    /// Further than that no picture is moved, in steps.
+    const MOST: f64 = 0.35;
+    let all = times.len();
+    if all < 4 {
+        return times.to_vec();
+    }
+    let next = |at: usize| (at + 1) % all;
+    let gaps = |times: &[f64]| -> Vec<f64> {
+        let end = |at: usize| times.get(at + 1).copied();
+        let end = |at: usize| end(at).unwrap_or(times[0] + around.unwrap_or_default());
+        (0..ways.len()).map(|at| end(at) - times[at]).collect()
+    };
+    let old = gaps(times);
+
+    // For every picture with one before and one after it: how much of the way between them lies before it, and how sure that is
+    let middle_one = |at: usize| {
+        let (one, two) = (&ways[at], ways.get(next(at))?);
+        let parts = one.iter().zip(two).map(|(one, two)| {
+            let whole = [one[0] + two[0], one[1] + two[1]];
+            let far = whole[0].hypot(whole[1]);
+            (far, (one[0] * whole[0] + one[1] * whole[1]) / (far * far))
+        });
+        let mut parts: Vec<(f32, f32)> = parts.collect();
+        parts.sort_by(|one, two| two.0.total_cmp(&one.0));
+        parts.truncate(parts.len() / 5);
+        parts.retain(|(far, _)| *far > 4.0 * SLOW);
+        let mut parts: Vec<f32> = parts.into_iter().map(|(_, part)| part).collect();
+        parts.sort_by(f32::total_cmp);
+        let part = |of: usize| f64::from(parts[(parts.len() - 1) * of / 4]);
+        // Near to one of them, it is the first or the last one that moves.
+        (parts.len() >= ENOUGH && (0.15..0.85).contains(&part(2)))
+            .then(|| (part(2), (0.05 + part(3) - part(1)).powi(-2)))
+    };
+    let found: Vec<Option<(f64, f64)>> = (0..ways.len()).map(middle_one).collect();
+    let surest = found.iter().flatten().map(|one| one.1).fold(0.0, f64::max);
+
+    // All of that fits together best if the pictures are moved by so much (least squares, and no more than it takes).
+    let mut moved = vec![0.0; all];
+    for _ in 0..2000 {
+        let mut slope: Vec<f64> = moved.iter().map(|moved| moved * 0.15 * 0.15).collect();
+        for (before, found) in found.iter().enumerate() {
+            let Some((part, sure)) = found else { continue };
+            let (here, after) = (next(before), next(next(before)));
+            let is = part * (old[before] + old[here]) - old[before];
+            let off = moved[here] - (1.0 - part) * moved[before] - part * moved[after] - is;
+            let off = off * (4.0 * sure / surest).min(1.0);
+            slope[here] += off;
+            slope[before] -= (1.0 - part) * off;
+            slope[after] -= part * off;
+        }
+        for (moved, slope) in moved.iter_mut().zip(slope) {
+            *moved -= slope / 4.1;
+        }
+    }
+    let moved = times.iter().zip(moved);
+    let new: Vec<f64> = moved
+        .map(|(time, moved)| time + moved.clamp(-MOST, MOST))
+        .collect();
+
+    // How much faster or slower everything gets from one step to the next
+    let far = |way: &Vec<[f32; 2]>| {
+        let mut far: Vec<f32> = way.iter().map(|[x, y]| x.hypot(*y)).collect();
+        far.sort_by(|one, two| two.total_cmp(one));
+        far.iter().take(100).sum::<f32>() / 100.0
+    };
+    let far: Vec<f32> = ways.iter().map(far).collect();
+    let uneven = |gaps: &[f64]| {
+        let speed = |at: usize| far[at] / gaps[at] as f32;
+        let moves = (0..far.len() - 1).filter(|at| far[*at].min(far[at + 1]) > SLOW);
+        let steps = moves.map(|at| (speed(at + 1) / speed(at)).log2().abs());
+        middle(&steps.collect::<Vec<_>>())
+    };
+    if uneven(&gaps(&new)) < uneven(&old) * 0.95 {
+        new
+    } else {
+        times.to_vec()
+    }
+}
+
+/// In so many pictures before and after it, a step that one could see is compared.
+pub fn near(rate: f64) -> usize {
+    (rate / 5.0).max(8.0) as usize
+}
+
+/// Whether nobody sees the steps in `range`: they are hardly larger than the largest ones `near` them. The steps are a ring.
+/// Brightness may change a bit more, because the first picture of a file is often saved better than the last one.
+pub fn goes_on(steps: &[Step], range: Range<usize>, near: usize) -> bool {
+    let all = steps.len();
+    let near = near.min((all - range.len()) / 2);
+    let (before, after) = (
+        range.start + all - near..range.start + all,
+        range.end..range.end + near,
+    );
+    let around = || {
+        before
+            .clone()
+            .chain(after.clone())
+            .map(|at| &steps[at % all])
+    };
+    let most = |what: fn(&Step) -> f32| around().map(what).fold(0.0, f32::max);
+    let (far, step) = (most(|step| step.far), most(|step| step.all));
+    (steps[range].iter())
+        .all(|now| now.far <= (far * 1.25).max(SLOW * 3.0) && now.all <= (step * 1.8).max(0.5))
+}
+
+/// After which of these pictures something else starts: it looks nothing like before, and what was before does not come back
+/// soon, as it would after lightning.
+fn cuts(steps: &[Step], pictures: &[usize]) -> Vec<usize> {
+    const SOON: usize = 8;
+    let like = |one: usize, other: usize| {
+        let (one, other) = (pictures.get(one), pictures.get(other));
+        let (Some(one), Some(other)) = (one, other) else {
+            return None; // there is no such picture
+        };
+        Some(alike(&steps[*one].light, &steps[*other].light) > 0.8)
+    };
+    let cut = |at: &usize| {
+        let (old, new) = (*at, at + 1);
+        alike(&steps[pictures[old]].light, &steps[pictures[new]].light) < 0.5
+            && old.checked_sub(1).and_then(|before| like(before, old)) != Some(false)
+            && like(new, new + 1) != Some(false)
+            && (1..=SOON).all(|later| like(old, new + later) != Some(true))
+            && (1..=SOON.min(old)).all(|sooner| like(new, old - sooner) != Some(true))
+    };
+    (0..pictures.len().saturating_sub(1)).filter(cut).collect()
+}
+
+/// How much two pictures look like each other, whatever their brightness is: 1 is the same, 0 is something else.
+fn alike(one: &[f32], other: &[f32]) -> f32 {
+    let mean = |all: &[f32]| all.iter().sum::<f32>() / all.len() as f32;
+    let (one_mean, other_mean) = (mean(one), mean(other));
+    let (mut both, mut ones, mut others) = (0.0, 0.0, 0.0);
+    for (one, other) in one.iter().zip(other) {
+        let (one, other) = (one - one_mean, other - other_mean);
+        both += one * other;
+        ones += one * one;
+        others += other * other;
+    }
+    // One color everywhere, like black
+    let flat = one.len() as f32 * 0.01;
+    match (ones < flat, others < flat) {
+        (true, true) => 1.0,
+        (false, false) => both / (ones * others).sqrt(),
+        _ => 0.0,
+    }
+}
+
+/// How new every picture is, compared with what usually is new around it. Nothing where the video stands still.
+fn news(steps: &[Step], rate: f64) -> Vec<Option<f32>> {
+    let all = steps.len();
+    let near = |at: usize, seconds: f64| {
+        let far = (rate * seconds / 2.0).ceil() as usize;
+        // The first one comes after the last one, and that may be a jump.
+        at.saturating_sub(far).max(1)..(at + far + 1).min(all)
+    };
+    // In a fifth of a second something new comes at least once. What is usual is so for most of a second.
+    let usual = |what: fn(&Step) -> f32| -> Vec<f32> {
+        let most = |at| (steps[near(at, 0.2)].iter().map(what)).fold(0.0, f32::max);
+        let most: Vec<f32> = (0..all).map(most).collect();
+        let mut usual: Vec<f32> = (0..all).map(|at| middle(&most[near(at, 1.0)])).collect();
+        usual[0] = usual[0].min(usual[all - 1]);
+        usual
+    };
+    let (far, change) = (usual(|step| step.far), usual(|step| step.change));
+    let new = |at: usize| {
+        let step = &steps[at];
+        if far[at] > SLOW {
+            Some(step.far / far[at])
+        } else if change[at] > FAINT {
+            Some(step.change / change[at])
+        } else {
+            // Something moves for a moment.
+            (step.far > 3.0 * SLOW || step.change > 3.0 * FAINT).then_some(1.0)
+        }
+    };
+    let mut news: Vec<Option<f32>> = (0..all).map(new).collect();
+    // When the same picture comes for longer, that was meant to be.
+    let pause = (rate / 4.0) as usize;
+    for run in news.chunk_by_mut(|one, two| !fresh(one) && !fresh(two)) {
+        if run.len() > pause && !fresh(&run[0]) {
+            run.fill(None);
+        }
+    }
+    news
+}
+
+fn fresh(new: &Option<f32>) -> bool {
+    new.is_some_and(|new| new > NEW)
+}
+
+fn again(new: &Option<f32>) -> bool {
+    new.is_some_and(|new| new <= NEW)
+}
+
+fn middle(all: &[f32]) -> f32 {
+    let mut all = all.to_vec();
+    all.sort_by(f32::total_cmp);
+    all.get(all.len() / 2).copied().unwrap_or_default()
+}
+
+/// The pictures of a film that are evenly spread over the time of the video, if there is one.
+fn rhythm(news: &[Option<f32>], file: f64) -> Option<Film> {
+    // Films in America run a thousandth slower.
+    let american = file * 1.001;
+    let slower = if (american - american.round()).abs() < 0.005 {
+        1.001
+    } else {
+        1.0
+    };
+    let films = FILMS.map(|film| film / slower).into_iter();
+    let films = films.filter(|film| *film < file - 0.01).chain([file]);
+    let moves = news.iter().any(fresh);
+    let films = films.skip_while(|film| !moves && *film < file);
+
+    let signal = |new: &Option<f32>| match new {
+        None => 0.0,
+        new if fresh(new) => 1.0,
+        _ => -0.3,
+    };
+    let signal: Vec<f32> = news.iter().map(signal).collect();
+    let mut best: Option<(f32, Film)> = None;
+    for rate in films {
+        let every = file / rate;
+        // The video may start in the middle of a step.
+        for part in -3..=3 {
+            let Some(starts) = starts(&signal, every, f64::from(part) * every / 4.0) else {
+                continue;
+            };
+            let next = starts.iter().skip(1).copied().chain([news.len()]);
+            let (mut kept, mut empty, mut lost, mut missed) = (0.0, 0.0, 0.0, 0.0);
+            for (start, next) in starts.iter().zip(next.clone()) {
+                let new = news[*start..next].iter().flatten();
+                let new: Vec<f32> = new.copied().filter(|new| *new > NEW).collect();
+                let most = new.iter().copied().fold(0.0, f32::max);
+                if !new.is_empty() || *start == 0 {
+                    kept += 1.0;
+                    lost += new.len().saturating_sub(1) as f32;
+                    missed += (new.iter().map(|new| new.min(1.0))).sum::<f32>() - most.min(1.0);
+                } else if again(&news[*start]) {
+                    empty += 1.0;
+                }
+            }
+            let good = kept - empty - lost / 2.0;
+            if missed + empty <= MISFITS * starts.len() as f32
+                && best.as_ref().is_none_or(|(best, _)| good > best + 0.05)
+            {
+                let film = Film {
+                    times: (0..starts.len()).map(|step| step as f64).collect(),
+                    // The last time that a picture is repeated, it had the most time to get good.
+                    pictures: next.map(|next| next - 1).collect(),
+                    rate,
+                    around: Some(starts.len() as f64),
+                    cuts: Vec::new(),
+                };
+                best = Some((good, film));
+            }
+        }
+    }
+    best.map(|(_, film)| film)
+}
+
+/// Where new pictures start, if there is one in `every` so many and the first one starts at `from`: the way that leaves out
+/// the least.
+fn starts(signal: &[f32], every: f64, from: f64) -> Option<Vec<usize>> {
+    /// So far from its exact place a picture may start.
+    const FAR: usize = 3;
+    let exact = |picture: usize| picture as f64 * every + from;
+    // Whatever the first one is, there is no less than what fits into the time.
+    let count = ((signal.len() as f64 - from.min(0.0)) / every).round() as usize;
+    let first = |picture: usize| match picture {
+        0 => 0,
+        _ => (exact(picture).round() as usize).saturating_sub(FAR),
+    };
+    // For every picture and each place it may start at: how good that is, and where the one before it starts
+    let mut ways = vec![vec![(0.0_f32, 0_usize)]];
+    for picture in 1..=count {
+        let before = &ways[picture - 1];
+        let way = |at: usize| {
+            let from = (before.iter().enumerate())
+                .map(|(way, (good, _))| (*good, first(picture - 1) + way))
+                .filter(|(good, start)| *start < at && good.is_finite());
+            let from = from.max_by(|one, two| one.0.total_cmp(&two.0));
+            let off = (at as f64 - exact(picture)).abs() as f32;
+            let new = signal.get(at).copied().unwrap_or_default();
+            from.map_or((f32::NEG_INFINITY, 0), |(good, start)| {
+                (good + new - (off - 1.0).max(0.0) * 0.15, start)
+            })
+        };
+        let last = exact(picture).round() as usize + FAR;
+        ways.push((first(picture)..=last).map(way).collect());
+    }
+    // After the last one comes the end.
+    let mut at = signal.len();
+    let (good, _) = *ways[count].get(at.checked_sub(first(count))?)?;
+    if count == 0 || !good.is_finite() {
+        return None;
+    }
+    let mut starts = Vec::new();
+    for picture in (1..=count).rev() {
+        at = ways[picture][at - first(picture)].1;
+        starts.push(at);
+    }
+    starts.reverse();
+    Some(starts)
+}
+
+/// Every picture that is new, at the time that it has in the file
+fn as_they_come(steps: &[Step], news: &[Option<f32>], length: f64) -> Film {
+    let starts = (0..steps.len()).filter(|at| *at == 0 || fresh(&news[*at]));
+    let starts: Vec<usize> = starts.collect();
+    let time = |start: usize| second(steps, start);
+    let end = |next: Option<&usize>| next.map_or(length, |next| time(*next));
+    let long = |(at, start): (usize, &usize)| (end(starts.get(at + 1)) - time(*start)) as f32;
+    let long: Vec<f32> = starts.iter().enumerate().map(long).collect();
+    let usual = f64::from(middle(&long)).max(0.001);
+    let mut film = Film {
+        rate: 1.0 / usual,
+        around: Some(length / usual),
+        ..Film::default()
+    };
+    for (at, start) in starts.iter().enumerate() {
+        let next = starts.get(at + 1);
+        film.pictures
+            .push(next.map_or(steps.len(), |next| *next) - 1);
+        film.times.push(time(*start) / usual);
+        if f64::from(long[at]) > STAYS * usual {
+            film.pictures.push(film.pictures[film.pictures.len() - 1]);
+            film.times.push(end(next) / usual - 1.0);
+        }
+    }
+    film
+}
+
+/// Without the ones that another program already put in between. Our AI makes better ones from the rest.
+fn filmed(steps: &[Step], film: Film) -> Film {
+    let real = &film.pictures;
+    if real.len() < 20 {
+        return film;
+    }
+    let way = |two: &[usize]| (steps[two[0] + 1..=two[1]].iter().map(|step| step.raw)).sum();
+    let ways: Vec<f32> = real.windows(2).map(way).collect();
+    // For every second one: how many are softer than those next to them, and how uneven the movement around them is
+    let look = |start: usize| {
+        let sharp = |at: usize| steps[real[at]].sharp;
+        let soft = |at: &usize| sharp(*at) * 2.0 < sharp(at - 1) + sharp(at + 1);
+        let every = || (start..real.len() - 1).step_by(2);
+        let uneven: Vec<f32> = every().map(|at| (ways[at - 1] - ways[at]).abs()).collect();
+        let part = every().filter(soft).count() as f32 / uneven.len() as f32;
+        (part, middle(&uneven))
+    };
+    let (odd, even) = (look(1), look(2));
+    let made_up = |one: (f32, f32), other: (f32, f32)| {
+        one.0 > 0.95 && other.0 < 0.05 && one.1 * 2.0 < other.1
+    };
+    let keep = match (made_up(odd, even), made_up(even, odd)) {
+        (true, _) => 0,
+        (_, true) => 1,
+        _ => return film,
+    };
+    let pictures: Vec<usize> = real.iter().skip(keep).step_by(2).copied().collect();
+    Film {
+        times: (0..pictures.len()).map(|step| step as f64).collect(),
+        around: Some(pictures.len() as f64),
+        pictures,
+        rate: film.rate / 2.0,
+        ..film
+    }
+}
+
+impl Film {
+    /// How far everything moves from each picture to the next one, also from the last one to the first one if it goes around
+    fn ways(&self, steps: &[Step]) -> Vec<Vec<[f32; 2]>> {
+        let all = self.pictures.len() - usize::from(self.around.is_none());
+        let way = |at: usize| {
+            let mut way = vec![[0.0; 2]; steps[0].moved.len()];
+            let (from, to) = (self.pictures[at], self.pictures.get(at + 1));
+            let to = to.map_or(steps.len() + self.pictures[0], |to| *to);
+            for step in from + 1..=to {
+                for (sum, moved) in way.iter_mut().zip(&steps[step % steps.len()].moved) {
+                    sum[0] += moved[0];
+                    sum[1] += moved[1];
+                }
+            }
+            way
+        };
+        (0..all).map(way).collect()
+    }
+
+    /// A single one in between was only shown twice, because the one after it is missing. What moves there goes on evenly
+    /// without it. At the end they would be a stop.
+    fn leave_out_repeats(&mut self, news: &[Option<f32>]) {
+        let repeats = |film: &Self, at: usize| {
+            let new = film.pictures.get(at - 1..=at);
+            let new = new.map_or(&[][..], |two| &news[two[0] + 1..=two[1]]);
+            !new.iter().any(fresh) && new.iter().any(again)
+        };
+        for at in (1..self.pictures.len()).rev() {
+            let last = at == self.pictures.len() - 1;
+            let single = !repeats(self, at + 1) && (at == 1 || !repeats(self, at - 1));
+            if repeats(self, at) && (last || single) {
+                self.pictures[at - 1] = self.pictures.remove(at);
+                let time = self.times.remove(at);
+                if last {
+                    self.around = Some(time);
+                }
+            }
+        }
+    }
+}
+
+/// A gray picture, a bit blurred. That takes the noise of compressing away, and small movements can be measured.
+pub struct Soft {
+    light: Vec<f32>,
+    width: usize,
+}
+
+impl Soft {
+    /// `soft` is how far it is blurred, in pixels.
+    pub fn new(gray: &[u8], width: usize, soft: f32) -> Self {
+        let far = (soft * 3.0).ceil() as usize;
+        let parts: Vec<f32> = (0..=far)
+            .map(|off| (-((off * off) as f32) / (2.0 * soft * soft)).exp())
+            .collect();
+        let all = 2.0 * parts.iter().sum::<f32>() - parts[0];
+        let height = gray.len() / width;
+        let mut light = vec![0.0; width * height];
+        // First up and down, then from left to right. Beyond the edge it goes on like the edge.
+        let mut line = vec![0.0; width + 2 * far];
+        for (y, to) in light.chunks_exact_mut(width).enumerate() {
+            let middle = &mut line[far..far + width];
+            middle.fill(0.0);
+            for (off, part) in parts.iter().enumerate() {
+                let row = |y: usize| &gray[y * width..][..width];
+                let (up, down) = (row(y.saturating_sub(off)), row((y + off).min(height - 1)));
+                let part = if off == 0 { part / 2.0 } else { *part } / all;
+                for ((sum, up), down) in middle.iter_mut().zip(up).zip(down) {
+                    *sum += part * (f32::from(*up) + f32::from(*down));
+                }
+            }
+            let (left, right) = (line[far], line[far + width - 1]);
+            line[..far].fill(left);
+            line[far + width..].fill(right);
+            for (off, part) in parts.iter().enumerate() {
+                let part = if off == 0 { part / 2.0 } else { *part } / all;
+                let (left, right) = (&line[far - off..][..width], &line[far + off..][..width]);
+                for ((sum, left), right) in to.iter_mut().zip(left).zip(right) {
+                    *sum += part * (left + right);
+                }
+            }
+        }
+        Self { light, width }
+    }
+}
+
+/// How far every block of a picture moved to get to the `other` one, in pixels to the right and down. Nothing where there is
+/// no pattern that could tell. It is the movement that explains best what changed (least squares).
+pub fn moved(one: &Soft, other: &Soft, block: usize) -> Vec<[f32; 2]> {
+    /// So steep the pattern has to be at least, in both directions.
+    const STEEP: f32 = 2.0;
+    let width = one.width;
+    let (across, down) = (width / block, one.light.len() / width / block);
+    let mut all = Vec::with_capacity(across * down);
+    for top in 0..down {
+        // What it takes, added up for every column
+        let mut sums = [(); 5].map(|()| vec![0.0_f32; width]);
+        let [xx, xy, yy, xt, yt] = &mut sums;
+        for y in (top * block).max(1)..((top + 1) * block).min(one.light.len() / width - 1) {
+            let (a, b) = (
+                &one.light[(y - 1) * width..],
+                &other.light[(y - 1) * width..],
+            );
+            let (a, b) = (&a[..3 * width], &b[..3 * width]);
+            for x in 1..width - 1 {
+                let both = |at: usize| a[at] + b[at];
+                let right = (both(width + x + 1) - both(width + x - 1)) / 4.0;
+                let under = (both(2 * width + x) - both(x)) / 4.0;
+                let new = b[width + x] - a[width + x];
+                xx[x] += right * right;
+                xy[x] += right * under;
+                yy[x] += under * under;
+                xt[x] += right * new;
+                yt[x] += under * new;
+            }
+        }
+        for left in 0..across {
+            let sum = |all: &[f32]| all[left * block..][..block].iter().sum::<f32>();
+            let [xx, xy, yy, xt, yt] = [&*xx, &*xy, &*yy, &*xt, &*yt].map(|all| sum(all));
+            let clear = xx * yy - xy * xy;
+            all.push(if clear > ((block * block) as f32 * STEEP).powi(2) {
+                [(xy * yt - yy * xt) / clear, (xy * xt - xx * yt) / clear]
+            } else {
+                [0.0; 2]
+            });
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, path::PathBuf, time::Duration};
+
+    use image::{Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
+
+    use super::*;
+    use crate::{fps::Folder, player};
+
+    const WIDTH: usize = 120;
+
+    /// A video of soft dots that go to the right, one step in each of these pictures and each shown so many milliseconds. After
+    /// 10 steps they are where they were. Nothing in the file says how many pictures it has in a second.
+    fn dots(name: &str, pictures: &[(u32, u64)]) -> (Folder, PathBuf) {
+        let name = format!("kosmicengine-{name}-{}", std::process::id());
+        let folder = Folder::new(std::env::temp_dir().join(name)).unwrap();
+        let (gif, file) = (folder.0.join("dots.gif"), folder.0.join("dots.webm"));
+        let mut frames = GifEncoder::new(File::create(&gif).unwrap());
+        for (step, time) in pictures {
+            let picture = RgbaImage::from_fn(320, 180, |x, y| {
+                let wave = |at: u32| (at as f32 / 20.0 * std::f32::consts::TAU).sin();
+                let light = (128.0 + 50.0 * wave(x + 20 - step % 10 * 2) + 50.0 * wave(y)) as u8;
+                image::Rgba([light, light, light, 255])
+            });
+            let time = Delay::from_saturating_duration(Duration::from_millis(*time));
+            let frame = Frame::from_parts(picture, 0, 0, time);
+            frames.encode_frame(frame).unwrap();
+        }
+        drop(frames);
+        player::film(&gif, &file).unwrap();
+        (folder, file)
+    }
+
+    #[test]
+    fn compares_every_picture_with_the_one_before_it() {
+        // Every step is shown twice.
+        let twice: Vec<_> = (0..20).map(|at| (at / 2, 20)).collect();
+        let (_folder, file) = dots("look", &twice);
+        let look = |every| {
+            let mut last = 0;
+            let steps = super::look(&open(&file).unwrap(), every, &mut |count| {
+                last = count;
+                Ok(())
+            });
+            (steps.unwrap(), last)
+        };
+        let (steps, last) = look(1);
+        assert_eq!((steps.len(), last), (20, 20));
+        for (at, step) in steps.iter().enumerate() {
+            let new = at % 2 == 0; // also the first one, which comes after the last one
+            assert_eq!(step.far > 1.0, new, "{at} {}", step.far);
+            assert_eq!(step.change > 5.0, new, "{at} {}", step.change);
+            assert_eq!(step.all > 5.0, new, "{at} {}", step.all);
+            assert!(step.sharp > 0.0);
+            assert_eq!(step.place.mseconds(), at as u64 * 20);
+            assert_eq!((step.moved.len(), step.light.len()), (32 * 18, 32 * 18));
+        }
+        let (steps, _) = look(2);
+        assert_eq!(steps.len(), 10);
+        assert!(steps.iter().all(|step| step.far > 1.0));
+    }
+
+    #[test]
+    fn knows_videos_that_loop_by_themselves() {
+        let once = |steps: u32| (0..steps).map(|step| (step, 50)).collect::<Vec<_>>();
+        let (_one, around) = dots("loops", &once(20));
+        let (_other, jumps) = dots("jumps", &once(13));
+        assert!(loops(&around).unwrap());
+        assert!(!loops(&jumps).unwrap());
+    }
+
+    #[test]
+    fn stops_when_it_should() {
+        let (_folder, file) = dots("stop", &[(0, 20); 10]);
+        let mut asked = 0;
+        let steps = look(&open(&file).unwrap(), 1, &mut |_| {
+            asked += 1;
+            anyhow::ensure!(asked < 3, "enough");
+            Ok(())
+        });
+        assert_eq!(steps.err().unwrap().to_string(), "enough");
+        assert_eq!(asked, 3);
+    }
+
+    /// Soft waves in both directions, moved to the right and down. Nothing at all below them.
+    fn waves(right: f32, down: f32) -> Vec<u8> {
+        let one = |at: usize| {
+            let (x, y) = ((at % WIDTH) as f32 - right, (at / WIDTH) as f32 - down);
+            if at / WIDTH >= 60 {
+                return 50;
+            }
+            (128.0 + 50.0 * (x / 5.0).sin() + 50.0 * (y / 6.0).sin()).round() as u8
+        };
+        (0..WIDTH * 90).map(one).collect()
+    }
+
+    #[test]
+    fn movement_is_measured_in_parts_of_a_pixel() {
+        let soft = |right, down| Soft::new(&waves(right, down), WIDTH, 1.2);
+        for (right, down) in [(0.0, 0.0), (0.3, 0.0), (-0.3, 0.2), (1.5, -0.5)] {
+            let found = moved(&soft(0.0, 0.0), &soft(right, down), 30);
+            assert_eq!(found.len(), 4 * 3);
+            // The waves end in the second row.
+            for block in &found[..4] {
+                let off = (block[0] - right).hypot(block[1] - down);
+                // It takes every slope for a straight one, so large steps are a bit off.
+                let least = 0.02 + 0.04 * right.hypot(down);
+                assert!(off < least, "{block:?} is not {right} {down}");
+            }
+            assert_eq!(found[8..], [[0.0; 2]; 4]);
+        }
+    }
+
+    #[test]
+    fn a_blur_takes_noise_away_and_keeps_the_brightness() {
+        let noise: Vec<u8> = (0..WIDTH * 90)
+            .map(|at| if at * 7919 % 13 < 6 { 90 } else { 110 })
+            .collect();
+        let soft = Soft::new(&noise, WIDTH, 1.2);
+        let mean = |all: &mut dyn Iterator<Item = f32>| all.sum::<f32>() / noise.len() as f32;
+        let before = mean(&mut noise.iter().map(|light| f32::from(*light)));
+        let after = mean(&mut soft.light.iter().copied());
+        assert!((before - after).abs() < 0.5, "{before} {after}");
+        let apart = mean(&mut soft.light.iter().map(|light| (light - after).abs()));
+        assert!(apart < 5.0, "{apart}"); // before it is 10
+    }
+
+    /// A video that shows every picture of a film as often as `holds` says, in turns. The film never moves evenly.
+    fn video(holds: &[usize], pictures: usize) -> (Vec<Step>, Vec<usize>) {
+        let (mut video, mut last) = (Vec::new(), Vec::new());
+        for (picture, hold) in holds.iter().cycle().take(pictures).enumerate() {
+            let far = 0.2 + 0.1 * (picture as f32 * 0.7).sin();
+            for again in 0..*hold {
+                // A repeated picture is a bit different too, because the video is compressed.
+                let far = if again == 0 { far } else { 0.02 };
+                video.push(Step {
+                    place: ClockTime::SECOND * video.len() as u64 / 60,
+                    moved: vec![[0.0; 2]; 576],
+                    far,
+                    change: far * 50.0,
+                    all: far * 5.0,
+                    raw: far * 5.0,
+                    sharp: 14.0,
+                    light: vec![100.0; 576],
+                });
+            }
+            last.push(video.len() - 1);
+        }
+        (video, last)
+    }
+
+    fn film(video: &[Step]) -> Film {
+        super::film(video, Some(60.0), video.len() as f64 / 60.0)
+    }
+
+    fn assert_close(found: &[f64], expected: &[f64]) {
+        let far = |(one, other): (&f64, &f64)| (one - other).abs() > 0.01;
+        let off = found.iter().zip(expected).any(far);
+        assert!(found.len() == expected.len() && !off, "{found:?}");
+    }
+
+    fn even(steps: usize) -> Vec<f64> {
+        (0..steps).map(|step| step as f64).collect()
+    }
+
+    #[test]
+    fn finds_the_film_in_a_video() {
+        for (holds, rate) in [
+            (&[1][..], 60.0),
+            (&[2], 30.0),
+            (&[2, 3], 24.0),
+            (&[3, 2, 2, 3], 24.0),
+            (&[3, 1, 1, 1, 1, 1, 1, 1], 48.0),
+            (&[1, 1, 1, 1, 2], 50.0),
+            (&[4], 15.0),
+            (&[5], 12.0),
+            (&[6], 10.0),
+        ] {
+            let (video, pictures) = video(holds, 120);
+            let film = film(&video);
+            assert_eq!(film.pictures, pictures, "{holds:?}");
+            assert!((film.rate - rate).abs() < 0.01, "{holds:?} {}", film.rate);
+            assert_eq!(film.times, even(120), "{holds:?}");
+            assert_eq!(film.around, Some(120.0), "{holds:?}");
+            assert_eq!(film.cuts, [0; 0]);
+        }
+    }
+
+    #[test]
+    fn a_video_can_start_in_the_middle_of_a_repeat() {
+        let (video, pictures) = video(&[2, 3], 120);
+        // Only the last time that the first picture is shown, and the third of the one after it
+        for cut in [1, 2, 4] {
+            let mut video = video[cut..].to_vec();
+            (video[0].far, video[0].change) = (0.2, 10.0); // after the last one
+            let film = film(&video);
+            let left = pictures.iter().filter(|last| **last >= cut);
+            let left: Vec<usize> = left.map(|last| last - cut).collect();
+            assert_eq!(film.pictures, left, "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_rhythm_can_slip() {
+        let holds = [3, 2, 3, 1, 3, 2, 4, 2, 2, 3, 3, 2, 1, 3, 2, 3, 3, 2, 3, 3];
+        let (video, pictures) = video(&holds, 200);
+        let film = film(&video);
+        assert_eq!(film.pictures, pictures);
+        assert_eq!((film.rate, film.times), (24.0, even(200)));
+    }
+
+    /// Films in America run a thousandth slower, and so do videos made of them.
+    #[test]
+    fn knows_american_films() {
+        let (video, pictures) = video(&[2, 3], 120);
+        let length = video.len() as f64 * 1.001 / 60.0;
+        let film = super::film(&video, Some(60.0 / 1.001), length);
+        assert_eq!(film.pictures, pictures);
+        assert!((film.rate - 24.0 / 1.001).abs() < 0.001, "{}", film.rate);
+    }
+
+    #[test]
+    fn a_film_that_stands_still_for_a_while_keeps_its_rhythm() {
+        let (mut video, pictures) = video(&[2, 3], 120);
+        for step in &mut video[100..160] {
+            (step.far, step.change, step.all) = (0.005, 0.2, 0.0);
+        }
+        let film = film(&video);
+        assert_eq!((film.rate, film.pictures.len()), (24.0, pictures.len()));
+        assert_eq!(film.times, even(120));
+    }
+
+    #[test]
+    fn slow_movement_is_no_repetition() {
+        let (mut slow, _) = video(&[1], 200);
+        for step in &mut slow {
+            (step.far, step.change, step.all) = (0.03, 1.2, 0.1);
+        }
+        assert_eq!(film(&slow).pictures.len(), 200);
+        for step in &mut slow {
+            (step.far, step.change, step.all) = (0.0, 0.0, 0.0); // or nothing moves at all
+        }
+        let still = film(&slow);
+        assert_eq!((still.pictures.len(), still.rate), (200, 60.0));
+    }
+
+    #[test]
+    fn what_only_glows_is_read_by_brightness() {
+        let (mut video, pictures) = video(&[2, 3], 120);
+        for step in &mut video {
+            step.far = 0.001;
+        }
+        let film = film(&video);
+        assert_eq!((film.pictures, film.rate), (pictures, 24.0));
+    }
+
+    /// In lightning a few pictures in a row are quite different. Those around them still are no repeats.
+    #[test]
+    fn lightning_hides_no_movement() {
+        let (mut video, _) = video(&[1], 200);
+        for step in &mut video[100..108] {
+            (step.far, step.change) = (9.0, 90.0);
+        }
+        assert_eq!(film(&video).pictures.len(), 200);
+    }
+
+    #[test]
+    fn a_repeated_picture_is_left_out_but_not_its_time() {
+        let (mut video, _) = video(&[1], 200);
+        // 99 is shown twice and something is missing then, as if the PC was too slow for a moment.
+        (video[100].far, video[100].change) = (0.02, 1.0);
+        (video[101].far, video[101].change) = (0.4, 20.0);
+        let film = film(&video);
+        assert_eq!(film.pictures[97..102], [97, 98, 100, 101, 102]);
+        assert_eq!(film.times[97..102], [97.0, 98.0, 99.0, 101.0, 102.0]);
+        assert_eq!((film.rate, film.around), (60.0, Some(200.0)));
+    }
+
+    #[test]
+    fn pictures_without_a_rhythm_keep_their_own_times() {
+        // The last one of three stays for longer.
+        let (video, _) = video(&[2, 2, 12], 90);
+        let film = film(&video);
+        assert_eq!(film.pictures[..8], [1, 3, 15, 15, 17, 19, 31, 31]);
+        let times = [0.0, 1.0, 2.0, 7.0, 8.0, 9.0, 10.0, 15.0];
+        assert_close(&film.times[..8], &times);
+        assert_close(&[film.rate, film.around.unwrap()], &[30.0, 240.0]);
+    }
+
+    #[test]
+    fn a_file_with_uneven_times_keeps_them() {
+        // Like in a gif: a tenth of a second each, but every fifth one stays for a second.
+        let (mut video, _) = video(&[1], 50);
+        for (at, step) in video.iter_mut().enumerate() {
+            step.place = ClockTime::from_mseconds((at * 100 + at / 5 * 900) as u64);
+        }
+        let film = super::film(&video, None, 14.0);
+        assert_eq!(film.pictures[..8], [0, 1, 2, 3, 4, 4, 5, 6]);
+        let times = [0.0, 1.0, 2.0, 3.0, 4.0, 13.0, 14.0, 15.0];
+        assert_close(&film.times[..8], &times);
+        assert_close(&[film.rate, film.around.unwrap()], &[10.0, 140.0]);
+    }
+
+    #[test]
+    fn the_last_picture_can_be_the_first_one_again() {
+        let (mut video, _) = video(&[2, 3], 193);
+        assert_eq!(film(&video).around, Some(193.0));
+        (video[0].far, video[0].change, video[0].all) = (0.01, 0.5, 0.1);
+        let around = film(&video);
+        assert_eq!((around.pictures.len(), around.around), (192, Some(192.0)));
+        assert_eq!(around.pictures[0], 1);
+        // Or it jumps.
+        (video[0].far, video[0].change, video[0].all) = (1.0, 50.0, 5.0);
+        let jumps = film(&video);
+        assert_eq!((jumps.pictures.len(), jumps.around), (193, None));
+    }
+
+    #[test]
+    fn a_flash_is_no_cut_but_another_scene_is() {
+        let (mut video, _) = video(&[1], 120);
+        let scene = |seed: usize, at: usize| ((at * seed) % 97 + at % 32) as f32;
+        for (picture, step) in video.iter_mut().enumerate() {
+            let light = |at: usize| match picture {
+                50..53 => 255.0 - scene(61, at) / 2.0, // lightning from behind
+                0..80 => scene(13, at),
+                _ => scene(29, at),
+            };
+            step.light = (0..576).map(light).collect();
+        }
+        assert_eq!(film(&video).cuts, [79]);
+    }
+
+    #[test]
+    fn reads_short_clips() {
+        for pictures in 0..4 {
+            let (video, last) = video(&[1], pictures);
+            let film = film(&video);
+            assert_eq!(film.pictures, last);
+            assert_eq!(film.times, even(pictures));
+        }
+    }
+
+    /// What a program puts in the middle between two pictures is softer, and as far from the one as from the other.
+    #[test]
+    fn leaves_out_what_was_made_up_before() {
+        let found = |soft: f32, uneven: f32| {
+            let (mut video, _) = video(&[1], 120);
+            for (at, step) in video.iter_mut().enumerate() {
+                step.far = 0.2;
+                step.raw = 1.0 + 0.3 * (at.div_ceil(2) % 3) as f32 + uneven * (at % 2) as f32;
+                step.sharp = if at % 2 == 1 { 14.0 - soft } else { 14.0 };
+            }
+            let film = film(&video);
+            (film.pictures, film.rate, film.times)
+        };
+        let all: Vec<usize> = (0..120).collect();
+        let half: Vec<usize> = (0..120).step_by(2).collect();
+        assert_eq!(found(0.4, 0.0), (half, 30.0, even(60)));
+        assert_eq!(found(0.0, 0.0), (all.clone(), 60.0, even(120)));
+        // Compressed videos can have a softer picture after every sharp one too, but those were filmed.
+        assert_eq!(found(0.4, 0.5), (all, 60.0, even(120)));
+    }
+
+    /// A video of pictures that were filmed at these times. Everything in them moves evenly, but not all of it as fast.
+    fn filmed_at(times: &[f64]) -> Vec<Step> {
+        let (mut video, _) = video(&[1], times.len());
+        for (at, step) in video.iter_mut().enumerate() {
+            // Before the first one comes the last one.
+            let before = match at {
+                0 => times[times.len() - 1] - times.len() as f64,
+                _ => times[at - 1],
+            };
+            let time = (times[at] - before) as f32;
+            let moved = |block: usize| [0.2 + 0.002 * block as f32, 0.1].map(|speed| speed * time);
+            step.moved = (0..576).map(moved).collect();
+            step.far = 1.3 * time;
+        }
+        video
+    }
+
+    #[test]
+    fn true_times_follow_the_movement() {
+        // Every second one is a third of a step late, as in videos that had another rhythm before.
+        let late = |at: usize| at as f64 + if at % 2 == 1 { 0.33 } else { 0.0 };
+        let film = film(&filmed_at(&(0..120).map(late).collect::<Vec<_>>()));
+        assert_eq!(film.pictures.len(), 120);
+        assert_eq!(film.around, Some(120.0));
+        for (at, two) in film.times.windows(2).enumerate() {
+            let gap = late(at + 1) - late(at);
+            assert!((two[1] - two[0] - gap).abs() < 0.03, "{at}: {two:?}");
+        }
+        // There is nothing to find in a video that has even times.
+        let even = super::tests::film(&filmed_at(&even(120)));
+        assert_eq!(even.times, super::tests::even(120));
+    }
+
+    /// What goes far tells something else here than what most of it does: sparks that go to and fro all the time.
+    #[test]
+    fn true_times_are_left_out_if_they_dont_help() {
+        let mut video = filmed_at(&even(120));
+        for (at, step) in video.iter_mut().enumerate() {
+            let slow = if at % 2 == 1 { 0.8 } else { 0.4 };
+            let back = if at % 2 == 1 { 1.0 } else { -0.98 };
+            for (block, moved) in step.moved.iter_mut().enumerate() {
+                *moved = match block {
+                    0..120 => [slow, 0.0],
+                    120..240 => [0.0, back],
+                    _ => [0.0, 0.0],
+                };
+            }
+        }
+        assert_eq!(film(&video).times, even(120));
+    }
+
+    /// When something stops, the last picture of its movement is not late.
+    #[test]
+    fn a_stop_does_not_change_the_times() {
+        let mut video = filmed_at(&even(120));
+        for step in &mut video[60..90] {
+            step.moved = vec![[0.0; 2]; 576];
+            (step.far, step.change, step.all) = (0.001, 0.1, 0.01);
+        }
+        assert_eq!(film(&video).times, even(120));
+    }
+}

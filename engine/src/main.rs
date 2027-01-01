@@ -6,6 +6,7 @@ mod around;
 mod fps;
 mod loops;
 mod player;
+mod read;
 mod screen;
 mod smooth;
 mod ways;
@@ -66,7 +67,11 @@ fn main() -> Result<()> {
         }
         ["--still", id, width, height] => still(id, (width.parse()?, height.parse()?)),
         ["--seamless", file] => {
-            println!("{}", player::seamless(Path::new(file))?);
+            println!("{}", read::loops(Path::new(file))?);
+            Ok(())
+        }
+        ["--read", file] => {
+            println!("{}", read::tell(Path::new(file))?);
             Ok(())
         }
         ["--loop", id, width, height] => loops::make(id, (width.parse()?, height.parse()?)),
@@ -75,7 +80,7 @@ fn main() -> Result<()> {
         ["--around", id] => fps::make(id, true),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --smooth ID | --around ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --read FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --smooth ID | --around ID | --play FILE...]"
         ),
     }
 }

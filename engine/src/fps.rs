@@ -22,10 +22,7 @@ use image::{
 use kosmicengine::{Making, Wallpaper, artist};
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::{
-    player::{Video, seamless},
-    screen::Screen,
-};
+use crate::{player::Video, read::loops, screen::Screen};
 
 /// Newer ones and slower ways to use them come a bit closer to pictures that they did not get to see. But then everything
 /// rests for a moment at every real picture, or the ones in between are softer.
@@ -588,12 +585,7 @@ impl Job {
         };
         let size = cover(video.size().context("It has no size")?, screen);
         // Some files don't say how many pictures they have.
-        let rate = video
-            .rate()
-            .filter(|rate| rate.numer() > 0)
-            .map_or(glances.len() as f64 / video.length.seconds_f64(), |rate| {
-                f64::from(rate.numer()) / f64::from(rate.denom())
-            });
+        let rate = (video.rate()).unwrap_or(glances.len() as f64 / video.length.seconds_f64());
         let colors = video.colors().context("It has no colors")?;
         let colors = Colors::new(&colors);
         drop(video);
@@ -606,7 +598,7 @@ impl Job {
         );
         let frames = (rate as f32, (rate * times) as f32);
         self.frames = Some(frames);
-        let around = seamless(&file)?;
+        let around = loops(&file)?;
         println!(
             "{}: {} real pictures, {rate:.2} a second, now {:.2}, {} x {}{}",
             wallpaper.name,

@@ -974,49 +974,6 @@ fn take(file: &Path, chain: &[gst::Element], to: &Path) -> Result<bool> {
     taken
 }
 
-/// Whether a video goes on at its start without a jump: the step from its last picture to its first one is no larger than
-/// the steps next to it. One that does would only get blurry from a loop fade.
-pub fn seamless(file: &Path) -> Result<bool> {
-    const SIZE: (usize, usize) = (480, 270);
-    const NEAR: usize = 12;
-    let small = format!("format=GRAY8, width={}, height={}", SIZE.0, SIZE.1);
-    let video = Video::open(file, &small)?;
-    let next = || -> Result<Option<Vec<u8>>> {
-        let Some(picture) = video.next()? else {
-            return Ok(None);
-        };
-        Ok(Some(picture.map_readable()?.to_vec()))
-    };
-    let step = |one: &[u8], two: &[u8]| -> u64 {
-        let steps = one.iter().zip(two).map(|(a, b)| u64::from(a.abs_diff(*b)));
-        steps.sum()
-    };
-    let largest = |pictures: &[Vec<u8>]| {
-        let steps = pictures.windows(2).map(|two| step(&two[0], &two[1]));
-        steps.max().unwrap_or(0)
-    };
-    let mut start = Vec::new();
-    while start.len() < NEAR
-        && let Some(picture) = next()?
-    {
-        start.push(picture);
-    }
-    let near_end = (video.length).saturating_sub(gst::ClockTime::from_mseconds(500));
-    let exactly = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
-    video.pipeline.seek_simple(exactly, near_end)?;
-    let mut end = Vec::new();
-    while let Some(picture) = next()? {
-        end.push(picture);
-    }
-    let end = &end[end.len().saturating_sub(NEAR)..];
-    let (Some(first), Some(last)) = (start.first(), end.last()) else {
-        bail!("There is no picture in it");
-    };
-    // Half a shade is nothing but noise.
-    let noise = (SIZE.0 * SIZE.1 / 2) as u64;
-    Ok(step(last, first) <= largest(&start).max(largest(end)).max(noise))
-}
-
 /// A video as single pictures, as fast as they can be decoded
 pub struct Video {
     pipeline: gst::Pipeline,
@@ -1101,13 +1058,11 @@ impl Video {
         Ok(None)
     }
 
-    /// How many pictures a second the file says that it has
-    pub fn rate(&self) -> Option<gst::Fraction> {
-        self.entry
-            .current_caps()?
-            .structure(0)?
-            .get("framerate")
-            .ok()
+    /// How many pictures a second the file says that it has. Some don't.
+    pub fn rate(&self) -> Option<f64> {
+        let caps = self.entry.current_caps()?;
+        let rate: gst::Fraction = caps.structure(0)?.get("framerate").ok()?;
+        (rate.numer() > 0).then(|| f64::from(rate.numer()) / f64::from(rate.denom()))
     }
 
     pub fn colors(&self) -> Option<gst_video::VideoColorimetry> {
@@ -1615,37 +1570,6 @@ mod tests {
         let (pictures, heard) = three_turns(&video);
         assert_eq!(pictures, expected);
         assert_eq!(heard, 700); // it is 150 ms too early each time
-    }
-
-    /// Something bright that goes from left to right in 20 steps. With fewer of them it jumps.
-    fn runner(folder: &Path, steps: u32) -> std::path::PathBuf {
-        let (gif, video) = (folder.join("run.gif"), folder.join("run.webm"));
-        let mut frames = image::codecs::gif::GifEncoder::new(File::create(&gif).unwrap());
-        for step in 0..steps {
-            let picture = image::RgbaImage::from_fn(320, 180, |x, _| {
-                let bright = (x + 320 - step * 16) % 320 < 80;
-                let shade = if bright { 220 } else { 20 };
-                image::Rgba([shade, shade, shade, 255])
-            });
-            let time = image::Delay::from_numer_denom_ms(50, 1);
-            frames
-                .encode_frame(image::Frame::from_parts(picture, 0, 0, time))
-                .unwrap();
-        }
-        drop(frames);
-        film(&gif, &video).unwrap();
-        video
-    }
-
-    #[test]
-    fn knows_videos_that_loop_by_themselves() {
-        let folder = std::env::temp_dir().join(format!("kosmicengine-run-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let loops = seamless(&runner(&folder, 20));
-        let jumps = seamless(&runner(&folder, 13));
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert!(loops.unwrap());
-        assert!(!jumps.unwrap());
     }
 
     #[test]

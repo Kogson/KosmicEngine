@@ -15,8 +15,9 @@ use kosmicengine::Wallpaper;
 
 use crate::{
     fps::{Colors, ENCODER, Folder, Job, Stopped, cover, name, notify, save},
-    loops::{Add, Both, Copy, FORMAT, Over, Way, rate, write},
-    player::{SHORTEST, Video, seamless},
+    loops::{Add, Both, Copy, FORMAT, Over, Way, write},
+    player::{SHORTEST, Video},
+    read,
     ways::{Choice, Shot, choices, ends, seen},
 };
 
@@ -66,13 +67,18 @@ impl Job {
         let wallpaper = self.wallpaper()?;
         let file = wallpaper.straight().filter(|file| file.is_file());
         let file = file.context("Its file is gone")?;
-        ensure!(!seamless(&file)?, "It already starts again without a jump");
+        ensure!(
+            !read::loops(&file)?,
+            "It already starts again without a jump"
+        );
         let screen = self.largest()?;
         let video = Video::open(&file, FORMAT)?;
         ensure!(video.length.seconds_f32() >= SHORTEST, "It is too short");
         let size = cover(video.size().context("It has no size")?, screen);
         let colors = Colors::new(&video.colors().context("It has no colors")?);
-        let rate = rate(&video).context("It does not say how many pictures a second it has")?;
+        let rate = video
+            .rate()
+            .context("It does not say how many pictures a second it has")?;
         drop(video);
 
         let folder = file.parent().context("It has no folder")?;
