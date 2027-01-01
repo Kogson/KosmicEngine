@@ -77,6 +77,14 @@ fn goal(mut film: Film, screen: f64) -> (Film, f64) {
     (film, rate)
 }
 
+/// Whether a copy with so many pictures a second would be the same: the film loops and never stops for a moment.
+fn is_fine(film: &Film, rate: f64, steps: &[Step]) -> bool {
+    // The file can be longer than that, because of its sound.
+    let (all, last) = (steps.len() as f64, steps[steps.len() - 1].place);
+    let length = last.saturating_sub(steps[0].place).seconds_f64() * all / (all - 1.0);
+    rate == film.rate && (film.around).is_some_and(|around| around > length * rate - 0.5)
+}
+
 /// All pictures of the copy once around, so many a second. It starts with the picture `from` of the film, or with the nearest
 /// one that is there alone.
 fn plan(film: &Film, ring: &Ring, from: usize, rate: f64) -> Vec<Shown> {
@@ -176,7 +184,13 @@ struct Original {
     colors: Colors,
     /// Of the copy
     size: (u32, u32),
+    /// What the AI drew for the film. Their numbers go on after those of the video.
+    drawn: Vec<Vec<u8>>,
 }
+
+/// The pictures of a way from the end of a film to its start that the AI drew, and how many steps after the end each of them
+/// comes
+type Way<Picture = Vec<u8>> = Vec<(f64, Picture)>;
 
 /// Makes the copy, or tells why there is nothing to improve.
 fn improve(job: &mut Job) -> Result<Option<String>> {
@@ -228,9 +242,9 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     }
     let around = film.around;
     let (film, rate) = goal(film, fastest);
-    let whole = rate == film.rate;
+    let fixed = rate == film.rate;
     let numbers = (film.rate as f32, rate as f32);
-    if whole && around.is_some() {
+    if is_fine(&film, rate, &steps) {
         let note = format!("Nothing to improve: {}, and it loops", frames(numbers));
         return Ok(Some(note));
     }
@@ -246,12 +260,13 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     job.frames = Some(numbers);
 
     let samples = samples(&film, &steps);
-    let video = Original {
+    let mut video = Original {
         file,
         steps,
         film,
         colors,
         size,
+        drawn: Vec::new(),
     };
     let mut source = video.source()?;
     for picture in samples.as_flattened() {
@@ -260,17 +275,21 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     drop(source);
     artist.learn(job, &samples, &|so_far| share.done(1, so_far * 0.3))?;
     let last = video.film.pictures.len() - 1;
-    let ring = match around {
-        Some(around) => Ring {
-            first: 0,
-            last,
-            gap: around - video.film.times[last],
-        },
-        None => find(job, &mut artist, &video, whole, &|so_far| {
+    let (ring, way) = match around {
+        Some(around) => {
+            let gap = around - video.film.times[last];
+            let first = 0;
+            (Ring { first, last, gap }, Vec::new())
+        }
+        None => find(job, &mut artist, &video, fixed, &|so_far| {
             share.done(1, 0.3 + so_far * 0.7)
         })?,
     };
-    println!("{ring:?}");
+    println!(
+        "{ring:?}, {:.2?}",
+        way.iter().map(|one| one.0).collect::<Vec<_>>()
+    );
+    let ring = video.add(ring, way);
 
     let shown = plan(&video.film, &ring, video.its_picture()?, rate);
     let part = work.0.join("improved.mp4");
@@ -279,7 +298,8 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     })?;
     let way = shown.iter().enumerate().filter(|(_, shown)| {
         let [from, to] = [ring.last, ring.first].map(|at| video.film.pictures[at]);
-        shown.other.is_some() || (shown.one.from, shown.one.to) == (from, to)
+        let drawn = shown.one.to >= video.steps.len();
+        shown.other.is_some() || drawn || (shown.one.from, shown.one.to) == (from, to)
     });
     let way: Vec<usize> = way.map(|(at, _)| at).collect();
     let way = way.first().map_or(0, |first| *first)..way.last().map_or(0, |last| last + 1);
@@ -370,6 +390,24 @@ impl Original {
         })
     }
 
+    /// Makes a way a part of the film. If the AI draws a long one in one go, it jumps where it starts and ends.
+    fn add(&mut self, ring: Ring, way: Way) -> Ring {
+        let Some(gap) = way.last().map(|last| ring.gap - last.0) else {
+            return ring;
+        };
+        let (film, last) = (&mut self.film, ring.last + way.len());
+        film.pictures.truncate(ring.last + 1);
+        film.times.truncate(ring.last + 1);
+        film.cuts.retain(|cut| *cut < ring.last);
+        let end = film.times[ring.last];
+        for (time, picture) in way {
+            film.pictures.push(self.steps.len() + self.drawn.len());
+            film.times.push(end + time);
+            self.drawn.push(picture);
+        }
+        Ring { last, gap, ..ring }
+    }
+
     fn give(&self, artist: &mut Artist, source: &mut Source, picture: usize) -> Result<()> {
         if artist.has(picture) {
             return Ok(());
@@ -409,6 +447,9 @@ impl Source<'_> {
         /// To one that comes later than that it is faster to jump.
         const SOON: usize = 120;
         let steps = &self.of.steps;
+        if let Some(drawn) = number.checked_sub(steps.len()) {
+            return Ok(self.of.drawn[drawn].clone());
+        }
         let place = steps[number].place;
         let near = place.saturating_sub(steps[number.saturating_sub(1)].place) / 2;
         if !(self.next..self.next + SOON).contains(&number) {
@@ -426,14 +467,14 @@ impl Source<'_> {
 }
 
 /// Looks for the way around that is seen least: one that the AI draws, or a fade in which the end and the start both go on.
-/// `whole`: no picture of the film may be moved, so it can only be whole steps long.
+/// What it drew for it comes along. `fixed`: no picture of the film may be moved, so each step is as long as the others.
 fn find(
     job: &mut Job,
     artist: &mut Artist,
     video: &Original,
-    whole: bool,
+    fixed: bool,
     done: &dyn Fn(f64) -> f64,
-) -> Result<Ring> {
+) -> Result<(Ring, Way)> {
     let (film, colors) = (&video.film, &video.colors);
     let (all, small) = (film.pictures.len(), cover(video.size, SMALL));
     let count = needed(all, film.rate);
@@ -505,50 +546,76 @@ fn find(
         println!("  {:?}: {:.2}", ways[*at].0, judged[*at]);
     }
 
-    let mut best: Option<(f32, Ring)> = None;
+    let mut best: Option<(f32, Ring, Way<RgbImage>)> = None;
     let (mut drawn, mut faded) = (0, 0);
     artist.forget(|_| false)?;
     let mut source = video.source()?;
     for at in order {
         let (choice, way) = &ways[at];
         let (first, last) = (choice.start, all - 1 - choice.end);
-        let (seen, gap) = match choice.kind {
+        let (seen, gap, way) = match choice.kind {
             Kind::Fade(steps) if faded == 0 => {
                 faded += 1;
-                (judged[at], -(steps as f64))
+                (judged[at], -(steps as f64), Vec::new())
             }
             // Large movements the AI draws in another way than small ones.
             Kind::Drawn(steps) if drawn < BEST => {
                 drawn += 1;
                 let [before, after] = choice.beside(&ends, &starts);
-                let pace = pace(&before, &slices(way), &after, width);
                 // So long the movement takes at its usual pace.
-                let gap = f64::from(pace.iter().sum::<f32>()).clamp(1.0, (steps * 2) as f64);
-                let gap = if whole { gap.round() } else { gap };
+                let gap = pace(&before, &slices(way), &after, width)
+                    .iter()
+                    .sum::<f32>();
+                let gap = f64::from(gap).clamp(1.0, (steps * 2) as f64).round() as usize;
                 let [from, to] = [last, first].map(|at| film.pictures[at]);
                 video.give(artist, &mut source, from)?;
                 video.give(artist, &mut source, to)?;
-                let wanted: Vec<Moment> = self::way(from, to, gap.round() as usize).collect();
+                let wanted: Vec<Moment> = self::way(from, to, gap).collect();
                 let so_far = 0.5 + 0.5 * drawn as f64 / BEST as f64;
-                let way = artist.pictures(job, &wanted, &|_| done(so_far))?;
-                let way: Result<Vec<Vec<u8>>> = at_once(&way, light).into_iter().collect();
+                let large = artist.pictures(job, &wanted, &|_| done(so_far))?;
+                let way: Result<Vec<Vec<u8>>> = at_once(&large, light).into_iter().collect();
                 let way = way?;
-                (seen(&before, &slices(&way), &after, width), gap)
+                let way = slices(&way);
+                // And so long each part of it.
+                let pace = pace(&before, &way, &after, width).into_iter();
+                let times = pace.scan(0.0, |time, pace| {
+                    *time += if fixed {
+                        1.0
+                    } else {
+                        f64::from(pace.clamp(0.5, 2.0))
+                    };
+                    Some(*time)
+                });
+                let times: Vec<f64> = times.collect();
+                let seen = seen(&before, &way, &after, width);
+                (seen, times[gap - 1], times.into_iter().zip(large).collect())
             }
             _ => continue,
         };
         println!("  in full size {choice:?}, {gap:.2} steps: {seen:.2}");
-        if best.is_none_or(|(least, _)| seen < least) {
-            best = Some((seen, Ring { first, last, gap }));
+        if best.as_ref().is_none_or(|(least, ..)| seen < *least) {
+            best = Some((seen, Ring { first, last, gap }, way));
         }
     }
-    // It is too short to choose.
-    let simple = Ring {
-        first: 0,
-        last: all - 1,
-        gap: 1.0,
+    let Some((_, ring, way)) = best else {
+        // It is too short to choose.
+        let (first, last, gap) = (0, all - 1, 1.0);
+        return Ok((Ring { first, last, gap }, Vec::new()));
     };
-    Ok(best.map_or(simple, |(_, ring)| ring))
+    if way.is_empty() {
+        return Ok((ring, Vec::new()));
+    }
+    let mut lost = |at: usize| -> Result<Vec<i16>> {
+        let ten = source.picture(film.pictures[at])?;
+        Ok(self::lost(colors, &ten, video.size.0 as usize))
+    };
+    let lost = [lost(ring.last)?, lost(ring.first)?];
+    let all = way.len() + 1;
+    let way = way.iter().enumerate().map(|(at, (time, drawn))| {
+        let part = (at + 1) as f32 / all as f32;
+        (*time, whole(colors, drawn, [&lost[0], &lost[1]], part))
+    });
+    Ok((ring, way.collect()))
 }
 
 /// What is between two pictures that are so many steps apart
@@ -1071,6 +1138,55 @@ mod tests {
     }
 
     #[test]
+    fn a_video_that_stops_for_a_moment_is_not_fine() {
+        let film = |around| Film {
+            around,
+            ..even(100)
+        };
+        // Each one is shown twice.
+        let step = |at: u64| Step {
+            place: gst::ClockTime::SECOND * at / 48,
+            ..Step::default()
+        };
+        let steps: Vec<Step> = (0..200).map(step).collect();
+        assert!(is_fine(&film(Some(100.0)), 24.0, &steps));
+        assert!(!is_fine(&film(Some(99.0)), 24.0, &steps)); // one of them stayed for longer
+        assert!(!is_fine(&film(None), 24.0, &steps));
+        assert!(!is_fine(&film(Some(100.0)), 60.0, &steps));
+    }
+
+    #[test]
+    fn a_way_that_was_drawn_belongs_to_the_film() {
+        gst::init().unwrap();
+        let mut film = even(10);
+        film.cuts = vec![4, 8];
+        let mut video = Original {
+            file: PathBuf::new(),
+            steps: vec![Step::default(); 20],
+            film,
+            colors: Colors::new(&"bt709".parse().unwrap()),
+            size: (4, 2),
+            drawn: Vec::new(),
+        };
+        let ring = Ring {
+            first: 2,
+            last: 7,
+            gap: 3.0,
+        };
+        let ring = video.add(ring, vec![(1.25, vec![1]), (2.0, vec![2])]);
+        assert_eq!((ring.first, ring.last, ring.gap), (2, 9, 1.0));
+        // What was left out at the end is gone.
+        let film = &video.film;
+        assert_eq!(film.pictures, [1, 3, 5, 7, 9, 11, 13, 15, 20, 21]);
+        assert_eq!(film.times[7..], [7.0, 8.25, 9.0]);
+        assert_eq!(film.cuts, [4]);
+        assert_eq!(video.drawn, [[1], [2]]);
+        // Nothing changes without one.
+        assert_eq!(video.add(ring, Vec::new()), ring);
+        assert_eq!(video.film.pictures.len(), 10);
+    }
+
+    #[test]
     fn a_picture_comes_out_as_it_is_in_the_file() {
         gst::init().unwrap();
         let folder =
@@ -1123,8 +1239,11 @@ mod tests {
                 steps,
                 colors,
                 size: (wide, high),
+                drawn: vec![vec![7]],
             };
-            let now = video.source().unwrap().picture(2).unwrap();
+            let mut source = video.source().unwrap();
+            assert_eq!(source.picture(5).unwrap(), [7]); // after those in the file
+            let now = source.picture(2).unwrap();
             assert_eq!(now.len(), ten.len(), "{format}");
             let off = now.iter().zip(&ten).filter(|(now, old)| now != old).count();
             assert_eq!(off, 0, "{format}");
