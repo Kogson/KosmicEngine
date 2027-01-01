@@ -96,6 +96,17 @@ impl Job {
         Ok(())
     }
 
+    /// It is ready, or there is a reason why there was nothing to do.
+    pub fn end(&self, note: Option<String>) -> Result<()> {
+        let end = note.map(|note| Making {
+            id: self.id.clone(),
+            process: std::process::id(),
+            note: Some(note),
+            ..Making::default()
+        });
+        Ok(self.config.set("making", end)?)
+    }
+
     /// The window takes the job out of the settings to stop it. Without its wallpaper there is nothing to do either.
     fn wanted(&self) -> bool {
         let making = self.config.get::<Option<Making>>("making");

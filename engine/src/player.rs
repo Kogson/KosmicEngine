@@ -1024,12 +1024,8 @@ impl Video {
         Ok(video)
     }
 
-    pub fn next(&self) -> Result<Option<gst::Buffer>> {
-        Ok(self.sample()?.and_then(|sample| sample.buffer_owned()))
-    }
-
     /// The next picture with its place in the video
-    pub fn next_at(&self) -> Result<Option<(gst::ClockTime, gst::Sample)>> {
+    pub fn next(&self) -> Result<Option<(gst::ClockTime, gst::Sample)>> {
         let Some(sample) = self.sample()? else {
             return Ok(None);
         };

@@ -11,12 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use gst::{ClockTime, prelude::*};
 use kosmicengine::Wallpaper;
 
 use crate::{
-    fps::{Output, cover},
     job::STEP,
     player::{SHORTEST, Video, its_picture},
     screen::Screen,
@@ -181,11 +180,11 @@ fn write(
 
     let (how, place) = its_picture(file, video.length);
     video.go_to(how, place)?;
-    let mut now = video.next_at()?;
+    let mut now = video.next()?;
     // The pictures in the fade are not there alone.
     if now.as_ref().is_none_or(|(place, _)| *place + near < fade) {
         video.go_to(gst::SeekFlags::ACCURATE, fade)?;
-        now = video.next_at()?;
+        now = video.next()?;
     }
     let (first, sample) = now.as_ref().context("There is no picture in it")?;
     let first = *first;
@@ -213,12 +212,12 @@ fn write(
                 Some(start) => start,
                 start => {
                     let video = Video::open(file, &what)?;
-                    let other = video.next_at()?.context("There is no picture in it")?;
+                    let other = video.next()?.context("There is no picture in it")?;
                     start.insert((video, other))
                 }
             };
             while other.0 + near < inside {
-                *other = video.next_at()?.context("It ends too early")?;
+                *other = video.next()?.context("It ends too early")?;
             }
             let other = other.1.buffer().context("A picture is empty")?;
             let part = inside.seconds_f32() / fade.seconds_f32();
@@ -226,12 +225,12 @@ fn write(
             mix(&mut mixed, &other.map_readable()?, part)?;
         }
         add(place, picture)?;
-        now = video.next_at()?;
+        now = video.next()?;
     }
     drop(video);
     // Then the start alone, up to where the copy began
     let (video, _) = start.context("It is shorter than it says")?;
-    while let Some((place, sample)) = video.next_at()?
+    while let Some((place, sample)) = video.next()?
         && place + near < first
     {
         if !go_on()? {
@@ -243,8 +242,89 @@ fn write(
     Ok(output.finish(go_on)?.then_some(first))
 }
 
+/// How large the copy is: as the video, but not larger than it takes to cover the screen. Encoders want even numbers, and
+/// GStreamer starts every row at a multiple of four.
+// shortcut: a wallpaper that is zoomed in later gets a bit softer, make it larger by its zoom if that bothers someone
+pub fn cover(video: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
+    let whole = |two: (u32, u32)| (f64::from(two.0.max(1)), f64::from(two.1.max(1)));
+    let (video, screen) = (whole(video), whole(screen));
+    let scale = (screen.0 / video.0).max(screen.1 / video.1).min(1.0);
+    let to = |pixels: f64, step: f64| ((pixels * scale / step).round() * step).max(step) as u32;
+    (to(video.0, 4.0), to(video.1, 2.0))
+}
+
+/// Saves pictures as a video.
+pub struct Output {
+    pipeline: gst::Pipeline,
+    bus: gst::Bus,
+    source: gst_app::AppSrc,
+}
+
+impl Output {
+    /// `encoder` makes H.265 of pictures like `caps`.
+    pub fn new(to: &Path, encoder: &str, caps: &gst::Caps) -> Result<Self> {
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=source format=time block=true ! {encoder} ! h265parse \
+             ! video/x-h265, stream-format=hvc1, alignment=au ! mp4mux ! filesink name=sink",
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("There is no pipeline"))?;
+        let source = (pipeline.by_name("source"))
+            .and_then(|source| source.downcast::<gst_app::AppSrc>().ok())
+            .context("The pipeline has no source")?;
+        source.set_caps(Some(caps));
+        (pipeline.by_name("sink"))
+            .context("The pipeline has no sink")?
+            .set_property("location", to);
+        let output = Self {
+            bus: pipeline.bus().context("The pipeline has no bus")?,
+            pipeline,
+            source,
+        };
+        output.pipeline.set_state(gst::State::Playing)?;
+        Ok(output)
+    }
+
+    pub fn add(&self, picture: gst::Buffer) -> Result<()> {
+        if self.source.push_buffer(picture).is_err() {
+            self.wait(gst::ClockTime::from_seconds(5))?;
+            bail!("The video can't be written");
+        }
+        Ok(())
+    }
+
+    /// Whether everything is written, once there comes nothing more
+    pub fn wait(&self, time: gst::ClockTime) -> Result<bool> {
+        let end = self
+            .bus
+            .timed_pop_filtered(time, &[gst::MessageType::Eos, gst::MessageType::Error]);
+        match end.as_ref().map(|message| message.view()) {
+            Some(gst::MessageView::Error(err)) => bail!("{}", err.error()),
+            end => Ok(end.is_some()),
+        }
+    }
+
+    /// Writes the rest. Tells whether it got that far, `go_on` is asked meanwhile.
+    pub fn finish(&self, go_on: &mut dyn FnMut() -> Result<bool>) -> Result<bool> {
+        self.source.end_of_stream()?;
+        while !self.wait(gst::ClockTime::from_mseconds(100))? {
+            if !go_on()? {
+                return Ok(false);
+            }
+        }
+        self.pipeline.set_state(gst::State::Null)?;
+        Ok(true)
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
 /// Puts a part of the other picture into this one, from 0 to 1. They have 16 bits for each number.
-fn mix(picture: &mut [u8], other: &[u8], part: f32) -> Result<()> {
+pub fn mix(picture: &mut [u8], other: &[u8], part: f32) -> Result<()> {
     if picture.len() != other.len() {
         bail!("Its pictures have different sizes");
     }
@@ -396,8 +476,9 @@ mod tests {
         assert_eq!(video.length.mseconds(), 3500);
         assert_eq!(video.size(), Some((64, 64))); // never larger
         let mut seen = Vec::new();
-        while let Some(picture) = video.next().unwrap() {
-            seen.push(picture.map_readable().unwrap()[64 * 32 + 32]);
+        while let Some((_, picture)) = video.next().unwrap() {
+            let picture = picture.buffer().unwrap().map_readable().unwrap();
+            seen.push(picture[64 * 32 + 32]);
         }
         // Which picture of the video each one is. The last five fade into the first five.
         let mixed = |step: usize| {
@@ -442,5 +523,16 @@ mod tests {
             None
         );
         assert!(write(&file, 0.5, SCREEN, "nothing", &to, &mut || Ok(true)).is_err());
+    }
+
+    #[test]
+    fn covers_the_screen_and_is_not_larger_than_the_video() {
+        let screen = (2560, 1440);
+        assert_eq!(cover((3840, 2160), screen), screen);
+        assert_eq!(cover(screen, screen), screen);
+        assert_eq!(cover((1920, 1080), screen), (1920, 1080));
+        assert_eq!(cover((1080, 1920), (1920, 1080)), (1080, 1920));
+        assert_eq!(cover((3840, 1600), screen), (3456, 1440));
+        assert_eq!(cover((1366, 767), screen), (1368, 768));
     }
 }

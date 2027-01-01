@@ -52,7 +52,7 @@ pub fn look(
     let mut steps = Vec::new();
     let (mut first, mut before): (Option<Picture>, Option<Picture>) = (None, None);
     let mut at = 0;
-    while let Some((place, sample)) = video.next_at()? {
+    while let Some((place, sample)) = video.next()? {
         at += 1;
         if (at - 1) % every != 0 {
             continue;
@@ -86,7 +86,7 @@ pub fn loops(file: &Path) -> Result<bool> {
     let video = open(file)?;
     let near = near(video.rate().unwrap_or(60.0));
     let next = || -> Result<Option<Picture>> {
-        let picture = video.next_at()?;
+        let picture = video.next()?;
         picture.map(|(_, sample)| Picture::new(&sample)).transpose()
     };
     let mut start = Vec::new();
@@ -349,6 +349,21 @@ fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec
     } else {
         times.to_vec()
     }
+}
+
+/// Whether anything changes at all
+pub fn moves(steps: &[Step]) -> bool {
+    (steps.iter()).any(|step| step.far > 3.0 * SLOW || step.change > 3.0 * FAINT)
+}
+
+/// Which part of the pictures is the same as the one before it, where everything else moves
+pub fn still(steps: &[Step], rate: f64) -> f64 {
+    if steps.is_empty() {
+        return 0.0;
+    }
+    let news = news(steps, rate);
+    let again = news.iter().skip(1).filter(|new| again(new)).count();
+    again as f64 / steps.len() as f64
 }
 
 /// In so many pictures before and after it, a step that one could see is compared.
@@ -1000,6 +1015,34 @@ mod tests {
         let film = film(&video);
         assert_eq!((film.rate, film.pictures.len()), (24.0, pictures.len()));
         assert_eq!(film.times, even(120));
+    }
+
+    #[test]
+    fn a_picture_that_is_a_video_does_not_move() {
+        let (mut steps, _) = video(&[1], 100);
+        for step in &mut steps {
+            (step.far, step.change) = (0.01, 0.5); // from the compression
+        }
+        assert!(!moves(&steps) && !moves(&[]));
+        // A light that goes on once is enough.
+        steps[50].change = 10.0;
+        assert!(moves(&steps));
+        assert!(moves(&video(&[2], 20).0));
+    }
+
+    #[test]
+    fn what_stands_still_is_found_again() {
+        // Every fifth picture is shown twice, and then it stands still for a second because it was meant to.
+        let (mut steps, _) = video(&[1, 1, 1, 1, 2], 200);
+        let part = still(&steps, 60.0);
+        assert!((part - 1.0 / 6.0).abs() < 0.01, "{part}");
+        for step in &mut steps[100..160] {
+            (step.far, step.change) = (0.0, 0.2);
+        }
+        let part = still(&steps, 60.0);
+        assert!((part - 0.75 / 6.0).abs() < 0.01, "{part}");
+        assert_eq!(still(&video(&[1], 200).0, 60.0), 0.0);
+        assert_eq!(still(&[], 60.0), 0.0);
     }
 
     #[test]

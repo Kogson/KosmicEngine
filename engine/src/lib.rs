@@ -53,6 +53,8 @@ pub struct Making {
     /// The number of the program that does it
     pub process: u32,
     pub problem: Option<String>,
+    /// It ended without a copy, because there was nothing to improve.
+    pub note: Option<String>,
     /// It gets a loop, and not more pictures a second.
     pub around: bool,
 }
@@ -258,6 +260,9 @@ pub struct Wallpaper {
     /// How many pictures a second were really filmed, and how many the smoother copy has
     #[serde(default)]
     pub frames: Option<(f32, f32)>,
+    /// How its improved copy came to its loop, in words
+    #[serde(default)]
+    pub looped: String,
 }
 
 const AROUND: &str = "-around.mp4";
@@ -273,10 +278,48 @@ pub fn is_around(file: &Path) -> bool {
 }
 
 pub fn frames((from, to): (f32, f32)) -> String {
-    format!("{from:.0} → {to:.0} frames a second")
+    let (from, to) = (format!("{from:.0}"), format!("{to:.0}"));
+    if from == to {
+        format!("{to} frames a second")
+    } else {
+        format!("{from} → {to} frames a second")
+    }
 }
 
+/// The copies that the AI made, the best one first. Only the first one comes from this version.
+const COPIES: [&str; 4] = [
+    "improved-around.mp4",
+    "smooth-around.mp4",
+    "smooth.mp4",
+    "wallpaper-around.mp4",
+];
+
 impl Wallpaper {
+    /// Where its improved copy belongs, next to the original
+    pub fn improved(&self) -> PathBuf {
+        Path::new(&self.file).with_file_name(COPIES[0])
+    }
+
+    /// The copies that are there, the best one first
+    pub fn copies(&self) -> Vec<PathBuf> {
+        let copies = COPIES.map(|name| Path::new(&self.file).with_file_name(name));
+        copies.into_iter().filter(|copy| copy.exists()).collect()
+    }
+
+    /// What the AI made better in its copy
+    pub fn improvement(&self) -> String {
+        let frames = self.frames.map(frames);
+        let looped = Some(self.looped.clone()).filter(|looped| !looped.is_empty());
+        let all: Vec<String> = [frames, looped].into_iter().flatten().collect();
+        all.join(" · ")
+    }
+
+    /// Whether it plays one of them
+    pub fn is_copy(&self) -> bool {
+        let name = Path::new(&self.file).file_name();
+        COPIES.iter().any(|copy| name == Some(copy.as_ref()))
+    }
+
     /// The copy with more pictures a second, next to the original
     pub fn smooth(&self) -> PathBuf {
         Path::new(&self.file).with_file_name("smooth.mp4")
@@ -501,6 +544,53 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_of_all_versions_are_known() {
+        let folder =
+            std::env::temp_dir().join(format!("kosmicengine-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let of = |name: &str| Wallpaper {
+            file: folder.join(name).to_str().unwrap().into(),
+            ..Wallpaper::default()
+        };
+        let original = of("wallpaper.webm");
+        for other in ["wallpaper.webm", "picture.jpg", "loop-1-0.mp4"] {
+            std::fs::write(folder.join(other), "").unwrap();
+        }
+        assert!(original.copies().is_empty());
+        assert!(!original.is_copy());
+        let mut there = Vec::new();
+        for name in COPIES.iter().rev() {
+            std::fs::write(folder.join(name), "").unwrap();
+            there.insert(0, folder.join(name));
+            assert_eq!(original.copies(), there);
+            let copy = of(name);
+            assert_eq!(copy.copies(), there);
+            assert!(copy.is_copy(), "{name}");
+            assert_eq!(copy.original(), Some(folder.join("wallpaper.webm")));
+            assert_eq!(copy.improved(), folder.join("improved-around.mp4"));
+        }
+        assert!(is_around(&original.improved()));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn tells_what_the_ai_made_better() {
+        let mut wallpaper = Wallpaper::default();
+        assert_eq!(wallpaper.improvement(), "");
+        wallpaper.frames = Some((24.0, 180.0));
+        assert_eq!(wallpaper.improvement(), "24 → 180 frames a second"); // by an older version
+        wallpaper.looped = "Loop created".into();
+        let both = "24 → 180 frames a second · Loop created";
+        assert_eq!(wallpaper.improvement(), both);
+    }
+
+    #[test]
+    fn the_same_number_is_told_once() {
+        assert_eq!(frames((59.94, 60.0)), "60 frames a second");
+        assert_eq!(frames((23.976, 179.82)), "24 → 180 frames a second");
+    }
+
+    #[test]
     fn what_goes_around_needs_no_fade() {
         let mut settings = settings(&["one", "two"]);
         settings.list[0].file = "/a/smooth.mp4".into();
@@ -522,7 +612,11 @@ mod tests {
             let list: Vec<Wallpaper> = ron::from_str(text).unwrap();
             assert_eq!((list[0].id.as_str(), list[0].moving), ("1", true));
             assert_eq!(list[0].look, Look::default());
+            assert_eq!(list[0].looped, "");
         }
+        let old = r#"(id: "1", done: 0.5, left: None, frames: None, process: 7, problem: None, around: true)"#;
+        let making: Making = ron::from_str(old).unwrap();
+        assert_eq!((making.process, making.note), (7, None));
         let look: Look = ron::from_str("(blur: 0.5, later: 1)").unwrap();
         assert_eq!((look.blur, look.zoom), (0.5, 1.0));
         let graphics: Graphics = ron::from_str("(fps: 30)").unwrap();

@@ -75,7 +75,7 @@ impl Colors {
 }
 
 /// 8 bits for each number of a picture that has 10
-fn eight(ten: &[u8]) -> Vec<u8> {
+pub fn eight(ten: &[u8]) -> Vec<u8> {
     let numbers = ten.as_chunks::<2>().0.iter();
     numbers
         .map(|ten| ((u16::from_le_bytes(*ten) + 2) >> 2).min(255) as u8)
@@ -83,7 +83,7 @@ fn eight(ten: &[u8]) -> Vec<u8> {
 }
 
 /// What the way to the AI and back takes from a picture: colors beyond red, green and blue, and two of its ten bits
-fn lost(colors: &Colors, ten: &[u8]) -> Vec<i16> {
+pub fn lost(colors: &Colors, ten: &[u8]) -> Vec<i16> {
     let number = |ten: &[u8; 2]| u16::from_le_bytes(*ten) as i16;
     let back = colors.planes(&colors.rgb(&eight(ten)));
     let both = ten.as_chunks().0.iter().zip(back.as_chunks().0);
@@ -91,7 +91,7 @@ fn lost(colors: &Colors, ten: &[u8]) -> Vec<i16> {
 }
 
 /// A picture that the AI drew, with what the two pictures it is between had lost
-fn whole(colors: &Colors, rgb: &[u8], [one, other]: &[Vec<i16>; 2], part: f32) -> Vec<u8> {
+pub fn whole(colors: &Colors, rgb: &[u8], [one, other]: [&[i16]; 2], part: f32) -> Vec<u8> {
     let mut ten = colors.planes(rgb);
     for ((ten, one), other) in ten.as_chunks_mut().0.iter_mut().zip(one).zip(other) {
         let lost = f32::from(*one) * (1.0 - part) + f32::from(*other) * part;
@@ -121,9 +121,9 @@ mod tests {
         let rgb = colors.rgb(&eight(&one));
         assert_ne!(colors.planes(&rgb), one);
         let lost = [&one, &other].map(|ten| lost(&colors, ten));
-        assert_eq!(whole(&colors, &rgb, &lost, 0.0), one);
+        assert_eq!(whole(&colors, &rgb, [&lost[0], &lost[1]], 0.0), one);
         let rgb = colors.rgb(&eight(&other));
-        assert_eq!(whole(&colors, &rgb, &lost, 1.0), other);
+        assert_eq!(whole(&colors, &rgb, [&lost[0], &lost[1]], 1.0), other);
     }
 
     #[test]

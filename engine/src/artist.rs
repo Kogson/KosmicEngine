@@ -5,17 +5,16 @@
 use std::{
     collections::HashMap,
     fs,
-    io::BufWriter,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use image::{
-    ExtendedColorType, ImageEncoder, RgbImage,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
+    RgbImage,
     imageops::{grayscale, thumbnail},
 };
 use kosmicengine::artist;
@@ -28,7 +27,7 @@ use crate::{
 
 /// Newer ones and slower ways to use them come a bit closer to pictures that they did not get to see. But then everything
 /// rests for a moment at every real picture, or the ones in between are softer.
-pub const MODEL: &str = "rife-v4.18";
+const MODEL: &str = "rife-v4.18";
 
 /// Between two of the pictures that the artist has: 0 is the one, 1 the other.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +42,7 @@ pub struct Artist {
     /// Where its pictures are
     work: Folder,
     /// Those that it got, by their number
-    given: HashMap<usize, Rc<Coarse>>,
+    given: HashMap<usize, Arc<Coarse>>,
     curve: Curve,
     /// How often it ran already, and that it worked at least once
     runs: usize,
@@ -65,7 +64,7 @@ pub struct Drawing {
 /// A moment, as the AI gets it
 struct Wish {
     files: [PathBuf; 2],
-    near: [Rc<Coarse>; 2],
+    near: [Arc<Coarse>; 2],
     part: f64,
 }
 
@@ -92,7 +91,7 @@ impl Artist {
 
     pub fn give(&mut self, picture: usize, rgb: &RgbImage) -> Result<()> {
         save(rgb, rgb.dimensions(), &self.file(picture))?;
-        self.given.insert(picture, Rc::new(coarse(rgb)));
+        self.given.insert(picture, Arc::new(coarse(rgb)));
         Ok(())
     }
 
@@ -218,23 +217,13 @@ impl Artist {
         Ok(())
     }
 
-    /// What it drew for a moment. Graphics cards make a black picture now and then, so one that does not fit is drawn again.
-    pub fn picture(&mut self, job: &mut Job, drawing: &Drawing, moment: usize) -> Result<RgbImage> {
-        let wish = &drawing.wishes[moment];
-        let near = [&*wish.near[0], &*wish.near[1]];
-        let read = |drawing: &Drawing, moment: usize| -> Option<RgbImage> {
-            let new = drawing.folder.0.join("new");
-            let picture = image::open(name(&new, drawing.slots[moment] + 1)).ok()?;
-            Some(picture.into_rgb8()).filter(|picture| !broken(&coarse(picture), near))
-        };
-        if let Some(picture) = read(drawing, moment) {
-            return Ok(picture);
-        }
+    /// Draws one that was broken once more.
+    pub fn again(&mut self, job: &mut Job, drawing: &Drawing, moment: usize) -> Result<RgbImage> {
         println!("The AI draws a broken picture again");
-        let slot = drawing.slots[moment];
+        let (wish, slot) = (&drawing.wishes[moment], drawing.slots[moment]);
         let given = drawing.folder.0.join("given");
         let wish = Wish {
-            // The pictures themselves may be forgotten by now.
+            // It may have forgotten the pictures themselves by now.
             files: [0, 1].map(|side| name(&given, slot * 2 + side)),
             near: wish.near.clone(),
             part: wish.part,
@@ -242,7 +231,26 @@ impl Artist {
         let mut again = self.draw(job, vec![wish])?;
         let done = job.done();
         self.finish(job, &mut again, &|_| done)?;
-        read(&again, 0).context("The AI draws broken pictures")
+        again.picture(0).context("The AI draws broken pictures")
+    }
+
+    /// All of them, when they are few or small
+    pub fn pictures(
+        &mut self,
+        job: &mut Job,
+        moments: &[Moment],
+        done: &dyn Fn(f64) -> f64,
+    ) -> Result<Vec<RgbImage>> {
+        if moments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut drawing = self.start(job, moments)?;
+        self.finish(job, &mut drawing, done)?;
+        let pictures = (0..moments.len()).map(|moment| match drawing.picture(moment) {
+            Some(picture) => Ok(picture),
+            None => self.again(job, &drawing, moment),
+        });
+        pictures.collect()
     }
 
     /// Finds out at which moments it really draws in this video, with some pictures that it got. From then on it is asked for
@@ -301,6 +309,17 @@ impl Artist {
     }
 }
 
+impl Drawing {
+    /// What was drawn for a moment. Nothing if it is broken: graphics cards make a black picture now and then.
+    pub fn picture(&self, moment: usize) -> Option<RgbImage> {
+        let new = self.folder.0.join("new");
+        let picture = image::open(name(&new, self.slots[moment] + 1)).ok()?;
+        let near = &self.wishes[moment].near;
+        let fits = |picture: &RgbImage| !broken(&coarse(picture), [&near[0], &near[1]]);
+        Some(picture.into_rgb8()).filter(fits)
+    }
+}
+
 impl Drop for Drawing {
     fn drop(&mut self) {
         let _ = self.program.kill();
@@ -314,7 +333,8 @@ pub struct Folder(pub PathBuf);
 impl Folder {
     pub fn new(path: PathBuf) -> Result<Self> {
         let _ = fs::remove_dir_all(&path); // from a time when the PC was switched off
-        fs::create_dir_all(&path)?;
+        // It has to be a new one, because in memory others could have put one there.
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
 }
@@ -326,15 +346,14 @@ impl Drop for Folder {
 }
 
 /// The name that the AI wants for a picture
-pub fn name(folder: &Path, picture: usize) -> PathBuf {
+fn name(folder: &Path, picture: usize) -> PathBuf {
     folder.join(format!("{picture:08}.png"))
 }
 
-/// Fast to write and read, because it is gone soon.
-pub fn save(picture: &[u8], size: (u32, u32), to: &Path) -> Result<()> {
-    let file = BufWriter::new(fs::File::create(to)?);
-    let png = PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub);
-    Ok(png.write_image(picture, size.0, size.1, ExtendedColorType::Rgb8)?)
+/// Without packing it, or the AI would need a lot of time to unpack it. It looks at what is in a file and not at its name.
+fn save(picture: &[u8], (width, height): (u32, u32), to: &Path) -> Result<()> {
+    let head = format!("P6 {width} {height} 255\n");
+    Ok(fs::write(to, [head.as_bytes(), picture].concat())?)
 }
 
 /// How bright a picture is in each of its parts
@@ -375,7 +394,7 @@ fn broken(picture: &Coarse, near: [&Coarse; 2]) -> bool {
 }
 
 /// The last thing the AI said, apart from what it tells about the graphics card
-pub fn reason(log: &str) -> &str {
+fn reason(log: &str) -> &str {
     let mut lines = log.lines().rev().map(str::trim);
     lines
         .find(|line| !line.is_empty() && !line.starts_with('['))

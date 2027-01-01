@@ -133,6 +133,7 @@ fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpap
         look,
         disabled: false,
         frames: None,
+        looped: String::new(),
     })
 }
 

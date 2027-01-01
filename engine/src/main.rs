@@ -2,19 +2,15 @@
 
 //! The wallpaper service: shows a wallpaper behind the windows, and goes on to the next one when its time is over.
 
-#[expect(dead_code, reason = "AI improve comes next")]
 mod artist;
-#[allow(dead_code, reason = "AI improve comes next")]
 mod colors;
-mod fps;
-#[expect(dead_code, reason = "AI improve comes next")]
+mod improve;
 mod job;
 mod loops;
 mod player;
 mod read;
 mod screen;
 mod smooth;
-#[expect(dead_code, reason = "AI improve comes next")]
 mod ways;
 
 use std::{
@@ -82,10 +78,10 @@ fn main() -> Result<()> {
         }
         ["--loop", id, width, height] => loops::make(id, (width.parse()?, height.parse()?)),
         ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
-        ["--smooth", id] => fps::make(id),
+        ["--improve", id] => improve::make(id),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --read FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --smooth ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --read FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --improve ID | --play FILE...]"
         ),
     }
 }
