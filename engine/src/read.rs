@@ -257,24 +257,23 @@ pub fn film(steps: &[Step], rate: Option<f64>, length: f64) -> Film {
 
     let mut film = Film {
         rate,
-        around: loops.then_some(length * rate),
         ..Film::default()
     };
+    let mut start = 0.0;
     for (part, scene) in &scenes {
         if part[0] > 0 {
             film.cuts.push(film.pictures.len() - 1);
         }
         let pictures = scene.pictures.iter().map(|picture| part[0] + picture);
         film.pictures.extend(pictures);
-        // It ends where the next one starts, also if its rhythm takes a bit longer.
+        // It is not longer than in the file, also if its rhythm takes a bit longer. The next one starts where it ends.
         let steps = scene.times.last().map_or(1.0, |last| last + 1.0);
-        let step = (long(part) / steps).min(1.0 / scene.rate);
-        let times = scene
-            .times
-            .iter()
-            .map(|at| time(part[0]) + at.max(0.0) * step);
-        film.times.extend(times.map(|time| time * rate));
+        let step = (long(part) / steps).min(1.0 / scene.rate) * rate;
+        let times = scene.times.iter().map(|at| start + at.max(0.0) * step);
+        film.times.extend(times);
+        start += steps * step;
     }
+    film.around = loops.then_some(start);
     if loops && again(&news(steps, file)[0]) {
         film.pictures.pop();
         film.around = film.times.pop();
@@ -301,7 +300,7 @@ fn scene(steps: &[Step], file: f64, length: f64, loops: bool) -> Film {
         || as_they_come(steps, &news, length),
         |film| filmed(steps, film),
     );
-    film.leave_out_repeats(&news);
+    film.leave_out_repeats(steps, &news);
     if !loops {
         film.around = None;
     } else if again(&news[0]) && film.pictures.len() > 1 {
@@ -704,29 +703,32 @@ fn filmed(steps: &[Step], film: Film) -> Film {
     }
     let way = |two: &[usize]| (steps[two[0] + 1..=two[1]].iter().map(|step| step.raw)).sum();
     let ways: Vec<f32> = real.windows(2).map(way).collect();
-    // For every second one: how many are softer than those next to them, and how uneven the movement around them is
-    let look = |start: usize| {
-        let sharp = |at: usize| steps[real[at]].sharp;
-        let soft = |at: &usize| sharp(*at) * 2.0 < sharp(at - 1) + sharp(at + 1);
-        let every = || (start..real.len() - 1).step_by(2);
-        let uneven: Vec<f32> = every().map(|at| (ways[at - 1] - ways[at]).abs()).collect();
-        let part = every().filter(soft).count() as f32 / uneven.len() as f32;
-        (part, middle(&uneven))
+    // They are softer than those next to them, and so every second one is. The movement around them is even.
+    let sharp = |at: usize| steps[real[at]].sharp;
+    let soft = |at: usize| sharp(at) * 2.0 < sharp(at - 1) + sharp(at + 1);
+    let (made_up, others): (Vec<usize>, Vec<usize>) = (1..real.len() - 1).partition(|at| soft(*at));
+    let uneven = |some: &[usize]| {
+        let uneven = some.iter().map(|at| (ways[at - 1] - ways[*at]).abs());
+        middle(&uneven.collect::<Vec<_>>())
     };
-    let (odd, even) = (look(1), look(2));
-    let made_up = |one: (f32, f32), other: (f32, f32)| {
-        one.0 > 0.95 && other.0 < 0.05 && one.1 * 2.0 < other.1
-    };
-    let keep = match (made_up(odd, even), made_up(even, odd)) {
-        (true, _) => 0,
-        (_, true) => 1,
-        _ => return film,
-    };
-    let pictures: Vec<usize> = real.iter().skip(keep).step_by(2).copied().collect();
+    let turns = (2..real.len() - 1).filter(|at| soft(*at) != soft(at - 1));
+    if turns.count() * 10 < (real.len() - 3) * 9 || uneven(&made_up) * 2.0 >= uneven(&others) {
+        return film;
+    }
+    let first = usize::from(!soft(1));
+    let (mut found, mut at) = (Vec::new(), first);
+    while at < real.len() {
+        found.push(at);
+        at += 2;
+        // Where something was shown again, it can go on with the other ones.
+        if at + 1 < real.len() && soft(at) && (at + 2 == real.len() || !soft(at + 1)) {
+            at += 1;
+        }
+    }
     Film {
-        times: (0..pictures.len()).map(|step| step as f64).collect(),
-        around: Some(pictures.len() as f64),
-        pictures,
+        pictures: found.iter().map(|at| real[*at]).collect(),
+        times: found.iter().map(|at| (at - first) as f64 / 2.0).collect(),
+        around: Some((real.len() - first).div_ceil(2) as f64),
         rate: film.rate / 2.0,
         ..film
     }
@@ -736,41 +738,99 @@ impl Film {
     /// How far everything moves from each picture to the next one, also from the last one to the first one if it goes around
     fn ways(&self, steps: &[Step]) -> Vec<Vec<[f32; 2]>> {
         let all = self.pictures.len() - usize::from(self.around.is_none());
-        let way = |at: usize| {
-            let mut way = vec![[0.0; 2]; steps[0].moved.len()];
-            let (from, to) = (self.pictures[at], self.pictures.get(at + 1));
-            let to = to.map_or(steps.len() + self.pictures[0], |to| *to);
-            for step in from + 1..=to {
-                for (sum, moved) in way.iter_mut().zip(&steps[step % steps.len()].moved) {
-                    sum[0] += moved[0];
-                    sum[1] += moved[1];
-                }
-            }
-            way
-        };
-        (0..all).map(way).collect()
+        let next = |at: usize| self.pictures.get(at + 1).copied();
+        let next = |at: usize| next(at).unwrap_or(steps.len() + self.pictures[0]);
+        (0..all)
+            .map(|at| way(steps, self.pictures[at], next(at)))
+            .collect()
     }
 
-    /// A single one in between was only shown twice, because the one after it is missing. What moves there goes on evenly
-    /// without it. At the end they would be a stop.
-    fn leave_out_repeats(&mut self, news: &[Option<f32>]) {
-        let repeats = |film: &Self, at: usize| {
-            let new = film.pictures.get(at - 1..=at);
-            let new = new.map_or(&[][..], |two| &news[two[0] + 1..=two[1]]);
+    /// Some are only shown again, for a moment. If a program was too slow to film or to save, everything is further on
+    /// afterwards, and it goes on evenly without them. If it only waited, their time goes too. At the end they would be a stop.
+    fn leave_out_repeats(&mut self, steps: &[Step], news: &[Option<f32>]) {
+        let again = |film: &Self, at: usize| {
+            let new = &news[film.pictures[at - 1] + 1..=film.pictures[at]];
             !new.iter().any(fresh) && new.iter().any(again)
         };
-        for at in (1..self.pictures.len()).rev() {
-            let last = at == self.pictures.len() - 1;
-            let single = !repeats(self, at + 1) && (at == 1 || !repeats(self, at - 1));
-            if repeats(self, at) && (last || single) {
-                self.pictures[at - 1] = self.pictures.remove(at);
-                let time = self.times.remove(at);
-                if last {
-                    self.around = Some(time);
-                }
+        let mut at = 1;
+        while let Some(first) = (at..self.pictures.len()).find(|at| again(self, *at)) {
+            at = first;
+            let next = (at..self.pictures.len()).find(|at| !again(self, *at));
+            let waited = next.and_then(|next| self.waited(steps, at, next));
+            let next = next.unwrap_or(self.pictures.len());
+            if let Some((time, waited)) = waited {
+                self.times[at - 1] = time;
+                let later = self.times[next..].iter_mut().chain(&mut self.around);
+                later.for_each(|time| *time -= waited);
+            } else if next == self.pictures.len() {
+                self.around = Some(self.times[at]);
+            } else if next - at > 1 {
+                at = next; // That can be meant.
+                continue;
             }
+            // The last time that it is shown, it had the most time to get good.
+            self.pictures.drain(at - 1..next - 1);
+            self.times.drain(at..next);
         }
     }
+
+    /// When the picture before `at` was filmed, which is shown again until `next` comes, and how many steps of that time
+    /// everything only waited. Nothing if it does not go on in the same way, because then it can have stopped on its own.
+    fn waited(&self, steps: &[Step], at: usize, next: usize) -> Option<(f64, f64)> {
+        let (real, times) = (&self.pictures, &self.times);
+        let far = |from: usize, to: usize| -> f32 {
+            (steps[real[from] + 1..=real[to]].iter().map(|step| step.far)).sum()
+        };
+        // Before the first one there is nothing.
+        let start = at.saturating_sub(2);
+        let [one, two, three] = if at > 1 {
+            [start, at - 1, next]
+        } else {
+            [start, next, next + 1]
+        };
+        let (before, after) = (
+            way(steps, real[one], real[two]),
+            way(steps, real[two], *real.get(three)?),
+        );
+        let same = before.iter().zip(&after).map(|(one, two)| {
+            let (far, other) = (one[0].hypot(one[1]), two[0].hypot(two[1]));
+            let same = (one[0] * two[0] + one[1] * two[1]) / (far * other).max(f32::MIN_POSITIVE);
+            (far + other, same)
+        });
+        let mut same: Vec<(f32, f32)> = same.collect();
+        same.sort_by(|one, two| two.0.total_cmp(&one.0));
+        let same: Vec<f32> = same.iter().take(MOST).map(|block| block.1).collect();
+
+        let (from, to) = (start.saturating_sub(2), (next + 2).min(real.len() - 1));
+        let time = times[start] - times[from] + times[to] - times[next];
+        let usual = (far(from, start) + far(next, to)) / time as f32;
+        if middle(&same) < 0.9 || usual.is_nan() || usual < SLOW {
+            return None;
+        }
+        let long = times[next] - times[start];
+        // Everything after it stays in the rhythm.
+        let least = if (times[next] - times[at]).fract() == 0.0 {
+            1.0
+        } else {
+            0.5
+        };
+        let waited = (long - f64::from(far(start, next) / usual)) / least;
+        let waited = (waited.round() * least).clamp(0.0, (long - 1.0).max(0.0));
+        let part = f64::from(far(start, at - 1) / far(start, next));
+        Some((times[start] + (long - waited) * part, waited))
+    }
+}
+
+/// How far everything moves from a picture of the video to a later one. They are a ring.
+fn way(steps: &[Step], from: usize, to: usize) -> Vec<[f32; 2]> {
+    let mut way = vec![[0.0; 2]; steps[0].moved.len()];
+    for step in from + 1..=to {
+        for (sum, moved) in way.iter_mut().zip(&steps[step % steps.len()].moved) {
+            sum[0] += moved[0];
+            sum[1] += moved[1];
+        }
+    }
+    way
 }
 
 /// A gray picture, a bit blurred. That takes the noise of compressing away, and small movements can be measured.
@@ -1228,16 +1288,75 @@ mod tests {
         assert_eq!(film(&video).pictures.len(), 200);
     }
 
+    /// When a program was too slow to film or to save, it shows the last picture again and then goes on where it should be.
     #[test]
-    fn a_repeated_picture_is_left_out_but_not_its_time() {
-        let (mut video, _) = video(&[1], 200);
-        // 99 is shown twice and something is missing then, as if the PC was too slow for a moment.
-        (video[100].far, video[100].change) = (0.02, 1.0);
-        (video[101].far, video[101].change) = (0.4, 20.0);
+    fn what_was_missed_keeps_its_time() {
+        for missed in 1..4 {
+            let times = (0..200).map(|at| {
+                if (100..100 + missed).contains(&at) {
+                    99
+                } else {
+                    at
+                }
+            });
+            let film = film(&filmed_at(&times.map(f64::from).collect::<Vec<_>>()));
+            let pictures = (0..200).filter(|at| !(99..99 + missed).contains(at));
+            let pictures: Vec<usize> = pictures.map(|at| at as usize).collect();
+            assert_eq!(film.pictures, pictures, "{missed}");
+            let times = (0..200).filter(|at| !(100..100 + missed).contains(at));
+            assert_close(&film.times, &times.map(f64::from).collect::<Vec<_>>());
+            assert_eq!((film.rate, film.around), (60.0, Some(200.0)));
+        }
+    }
+
+    /// Or it only waits, and then goes on where it was. In the copy it goes on at once.
+    #[test]
+    fn a_short_stop_takes_no_time() {
+        for waited in 1..5 {
+            let times =
+                (0..200 + waited).map(|at| if at < 100 { at } else { (at - waited).max(99) });
+            let mut video = filmed_at(&times.map(f64::from).collect::<Vec<_>>());
+            (video[0].moved, video[0].far) = (video[1].moved.clone(), video[1].far);
+            let film = film(&video);
+            let pictures = (0..200).map(|at| if at < 99 { at } else { at + waited } as usize);
+            assert_eq!(film.pictures, pictures.collect::<Vec<_>>(), "{waited}");
+            assert_close(&film.times, &even(200));
+            assert_eq!((film.rate, film.around), (60.0, Some(200.0)));
+        }
+        // Right at the start nothing tells how fast it was before.
+        let times = (0..120).map(|at: i32| f64::from((at - 1).max(0)));
+        let film = film(&filmed_at(&times.collect::<Vec<_>>()));
+        assert_eq!(film.pictures, (1..120).collect::<Vec<_>>());
+        assert_close(&film.times, &even(119));
+    }
+
+    /// One that came too early stays for longer, and nothing is missing after it.
+    #[test]
+    fn a_picture_that_came_too_early_gets_its_time() {
+        let times = (0..200).map(|at| if at == 100 { 101 } else { at });
+        let film = film(&filmed_at(&times.map(f64::from).collect::<Vec<_>>()));
+        let pictures = (0..200).filter(|at| *at != 100);
+        assert_eq!(film.pictures, pictures.collect::<Vec<_>>());
+        let times = (0..200).filter(|at| *at != 100).map(f64::from);
+        assert_close(&film.times, &times.collect::<Vec<_>>());
+    }
+
+    /// Where something swings back, it is as far away before as after it.
+    #[test]
+    fn what_turns_around_keeps_its_time() {
+        let times: Vec<f64> = (0..480)
+            .map(|at| 40.0 * (std::f64::consts::TAU * (f64::from(at) + 15.5) / 240.0).cos())
+            .collect();
+        let mut video = filmed_at(&times);
+        for step in &mut video {
+            step.far = step.far.abs();
+        }
+        (video[0].moved, video[0].far) = (vec![[0.0; 2]; 576], 0.0);
         let film = film(&video);
-        assert_eq!(film.pictures[97..102], [97, 98, 100, 101, 102]);
-        assert_eq!(film.times[97..102], [97.0, 98.0, 99.0, 101.0, 102.0]);
-        assert_eq!((film.rate, film.around), (60.0, Some(200.0)));
+        assert_eq!(film.rate, 60.0);
+        for (picture, time) in film.pictures.iter().zip(&film.times) {
+            assert!((*picture as f64 - time).abs() < 1.5, "{picture} at {time}");
+        }
     }
 
     #[test]
@@ -1344,6 +1463,20 @@ mod tests {
         let times: Vec<f64> = times.collect();
         assert_close(&parts.times, &times);
 
+        // The next one starts as soon as the one before it is over, also if that waits for a moment.
+        let mut waits = joined.clone();
+        for (at, step) in waits.iter_mut().enumerate().skip(1) {
+            let new = step.far > 0.05 && !(50..55).contains(&at);
+            step.far = if new { 0.2 } else { 0.0 };
+            step.moved = vec![[if new { 0.2 } else { 0.0 }, 0.0]; 576];
+        }
+        (waits[120].far, waits[120].change) = (20.0, 180.0);
+        let waits = film(&waits);
+        assert_eq!((waits.pictures.len(), &waits.cuts[..]), (91, &[45][..]));
+        let times = (0..46).map(f64::from);
+        let times = times.chain((0..45).map(|at| 46.0 + f64::from(at) * 0.8));
+        assert_close(&waits.times, &times.collect::<Vec<_>>());
+
         // It can go on at its start, or its last picture is the first one again.
         (joined[0].far, joined[0].change, joined[0].all) = (0.2, 10.0, 1.0);
         let parts = film(&joined);
@@ -1383,6 +1516,25 @@ mod tests {
         assert_eq!(found(0.0, 0.0), (all.clone(), 60.0, even(120)));
         // Compressed videos can have a softer picture after every sharp one too, but those were filmed.
         assert_eq!(found(0.4, 0.5), (all, 60.0, even(120)));
+    }
+
+    /// Where the film waits for a moment, the real ones can go on at the other places.
+    #[test]
+    fn finds_the_real_ones_after_a_stop() {
+        // What each picture shows, in steps of the film. Those in the middle between two are made up.
+        let shown =
+            (0..120).map(|at| f64::from(if at <= 80 { at } else { (at - 3).max(80) }) / 2.0);
+        let shown: Vec<f64> = shown.collect();
+        let mut video = filmed_at(&shown);
+        for (at, step) in video.iter_mut().enumerate() {
+            step.raw = step.far * (1.0 + 0.3 * (shown[at].ceil() % 3.0) as f32);
+            step.sharp = if shown[at].fract() == 0.0 { 14.0 } else { 13.6 };
+        }
+        let film = film(&video);
+        let real: Vec<f64> = film.pictures.iter().map(|at| shown[*at]).collect();
+        assert_eq!(real, even(59));
+        assert_eq!(film.rate, 30.0);
+        assert_close(&film.times, &even(59));
     }
 
     /// A video of pictures that were filmed at these times. Everything in them moves evenly, but not all of it as fast.
