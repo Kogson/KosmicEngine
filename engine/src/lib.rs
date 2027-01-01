@@ -35,7 +35,7 @@ pub struct Settings {
     /// The ids of those that were already there, while they are shuffled
     pub round: Vec<String>,
     pub graphics: Graphics,
-    /// The service's other jobs, see `--smooth` and `--around`
+    /// What `--improve` does right now, or how it ended
     pub making: Option<Making>,
 }
 
