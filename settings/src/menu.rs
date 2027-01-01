@@ -268,7 +268,8 @@ impl Page {
         if artist().exists() && !chosen.improved().exists() {
             let failed = ours.is_some_and(|making| making.problem.is_some());
             let button = widget::button::text(if failed { "Try again" } else { "Improve" });
-            let start = (works.is_none()).then(|| Message::Improve(chosen.id.clone()));
+            let free = works.is_none() && !self.stopping;
+            let start = free.then(|| Message::Improve(chosen.id.clone()));
             row.push(hint(
                 button.on_press_maybe(start),
                 "An AI on this PC draws the frames in between, as many as your screen can show, and a way from the end to the start. That takes minutes to hours, but only once",

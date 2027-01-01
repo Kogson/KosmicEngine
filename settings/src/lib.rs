@@ -175,13 +175,13 @@ fn set_login(asks: &Path, script: &Path, on: bool) -> Result<(), String> {
 }
 
 /// Starts it next to the window, which can be closed then. There is only one at a time, because they have one name.
+/// What systemd calls the AI's job
+const JOB: &str = "kosmicengine-improve";
+
 fn improve(id: &str) -> Result<(), String> {
     let started = Command::new("systemd-run")
-        .args(["--user", "--quiet", "--collect", "--nice=19"])
-        .args([
-            "--unit=kosmicengine-improve",
-            "--description=Lets an AI improve a wallpaper (KosmicEngine)",
-        ])
+        .args(["--user", "--quiet", "--collect", "--nice=19", "--unit", JOB])
+        .arg("--description=Lets an AI improve a wallpaper (KosmicEngine)")
         // However it ends, its pictures don't stay in memory.
         .arg(format!(
             "--property=ExecStopPost=/bin/rm -rf {}",
@@ -194,6 +194,20 @@ fn improve(id: &str) -> Result<(), String> {
         Ok(started) if started.status.success() => Ok(()),
         Ok(started) => Err(String::from_utf8_lossy(&started.stderr).trim().into()),
         Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Waits until that job is over, 10 seconds at most. Before that, systemd starts no other one.
+fn stopped() {
+    for _ in 0..50 {
+        let state = Command::new("systemctl")
+            .args(["--user", "is-active", JOB])
+            .output();
+        let state = state.map(|state| state.stdout).unwrap_or_default();
+        if matches!(state.trim_ascii(), b"inactive" | b"failed" | b"") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -333,6 +347,8 @@ pub enum Message {
     /// Lets an AI make a copy of this wallpaper that is smoother and loops.
     Improve(String),
     StopImproving,
+    /// It is over, so the next one can start.
+    Stopped,
     /// Shows that copy, or the original again
     Play(bool),
     /// Deletes it.
@@ -369,6 +385,8 @@ pub struct Page {
     asking: Option<Message>,
     /// See `Message::Edit`. It only counts while that one is disabled.
     editing: Option<String>,
+    /// The AI was told to stop, and that takes it a moment.
+    stopping: bool,
 }
 
 impl Default for Page {
@@ -402,6 +420,7 @@ impl Page {
             problem,
             asking: None,
             editing: None,
+            stopping: false,
         }
     }
 
@@ -693,6 +712,8 @@ impl Page {
                 self.save_changes();
                 return self.act_on(Message::Changed);
             }
+            // With a double click on "Stop"
+            Message::Improve(_) if self.stopping => {}
             Message::Improve(id) => {
                 self.problem = None;
                 self.settings.making = Some(Making {
@@ -710,7 +731,16 @@ impl Page {
             Message::StopImproving => {
                 self.settings.making = None;
                 self.save("making", None::<Making>);
+                self.stopping = true;
+                return beside(
+                    |_| {
+                        stopped();
+                        Ok(())
+                    },
+                    |_: Result<(), String>| Message::Stopped,
+                );
             }
+            Message::Stopped => self.stopping = false,
             Message::Play(on) => {
                 if let Some(id) = self.chosen().map(|chosen| chosen.id.clone()) {
                     self.play(&id, on);
@@ -1243,6 +1273,18 @@ mod tests {
         assert_eq!(page.settings.making.as_ref().unwrap().id, "one");
         page.act(Message::Problem("no systemd".into()));
         assert_eq!(page.settings.making, None);
+    }
+
+    #[test]
+    fn a_double_click_on_stop_does_not_start_it_again() {
+        let mut page = page(&["one"]);
+        page.act(Message::Improve("one".into()));
+        page.act(Message::StopImproving);
+        page.act(Message::Improve("one".into())); // now this button is at the same place
+        assert_eq!(page.settings.making, None);
+        page.act(Message::Stopped);
+        page.act(Message::Improve("one".into()));
+        assert!(page.settings.making.is_some());
     }
 
     #[test]
