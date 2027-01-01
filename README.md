@@ -18,9 +18,8 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
   play. That needs a graphics card that can write H.265 (tried with NVIDIA), otherwise the fade is made while it plays.
 - **Every wallpaper has its own look:** fit, zoom, position, speed, loop fade, mirror, brightness, contrast, gamma,
   saturation, hue, warmth, blur, sharpness, vignette, grain and hard pixels. You see it on your desktop while you drag.
-- **Smoother, if you want:** an AI can draw more pictures a second into a video, see below.
-- **A real loop, if you want:** the same AI can draw the pictures that are missing between the end of a video and its start.
-  Nothing is there twice, like in a fade.
+- **AI improve, if you want:** one click, and an AI on your own PC gives a video as many pictures a second as your screen can
+  show, and a loop if it has none, see below.
 - **Light on your PC.** The graphics card does the work, and while something is fullscreen, like a game or a film, the
   wallpaper pauses and leaves the graphics card's memory to it. It can also pause for maximized windows and on battery,
   show fewer pictures a second, or draw in a lower resolution. A picture without effects costs nothing.
@@ -55,7 +54,7 @@ good, bad and libav.
 
 If you have [Wallpaper Engine](https://store.steampowered.com/app/431960) in Steam, there is "From Steam" next to the "+".
 It shows the videos you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its own look,
-shuffle, smoother copies and the login screen.
+shuffle, improved copies and the login screen.
 
 KosmicEngine needs no account for this. It only reads the folder that Steam downloads them to and changes nothing in there.
 On the same drive an added one takes no extra space, and it stays when you unsubscribe in Steam. Scenes and web wallpapers
@@ -72,11 +71,24 @@ wallpaper only plays behind it.
 This asks for your password, because the login screen belongs to the system. After an update, switch it off and on again.
 Without the window, `sudo /usr/local/lib/kosmicengine/login-screen.sh --remove` undoes it.
 
-### Smoother videos and real loops with an AI
+### AI improve
 
-An AI can draw the pictures between those of a video, as many as your screen can show. That happens once and makes a copy,
-so playing it needs no AI, and you can go back to the original at any time. It is not included, because it needs a graphics
-card with Vulkan and some patience: about 10 minutes for a video of 8 seconds on an RTX 4070 SUPER, longer on others.
+An AI can make a copy of a video that is as smooth as your screen can show and has no jump where it starts again. One button
+does all of it, and only what the video needs:
+
+- **It looks for the real pictures.** Many videos claim to have 60 a second and show most of them two or three times, which
+  stutters. Only those that are really different count, that is the "24" in "24 → 180 frames a second". The AI draws new ones
+  between them, each at its own moment, so everything moves evenly.
+- **It creates a loop** if the video has none. It tries dozens of ways from the end to the start, sometimes without the first or
+  last moment of the video: some drawn by the AI, some as a soft fade in which both sides go on moving. It keeps the one that
+  you see least.
+- **It checks the result.** The finished copy is read once more, and the page tells you what was found in it, like
+  "24 → 180 frames a second · Loop created".
+
+Nothing leaves your PC. It happens once, so playing the copy needs no AI, and a switch brings the original back at any time.
+The AI is not included, because it needs a graphics card with Vulkan and some patience: about 5 minutes for a video of 8
+seconds on a 1440p screen with 180 Hz, and half an hour for a minute, with an RTX 4070 SUPER and 8 processor cores. You can
+close the window meanwhile, and it rests while something is fullscreen. It needs 3 GB of free space.
 
 The AI is [RIFE](https://github.com/TNTwise/rife-ncnn-vulkan). Its download has 825 MB, but only 21 MB of that stay:
 
@@ -87,15 +99,8 @@ mv ubuntu ~/.local/share/kosmicengine/rife
 rm ubuntu.zip
 ```
 
-Open KosmicEngine again, and every video has a "Make smoother" button. When the copy is ready, a message tells you how many
-frames a second it has now. Then there is a switch to go back to the original, and a trash can that deletes the copy.
-
-"Create loop" below it makes a copy as well. It tries dozens of ways from the end to the start, sometimes without the first
-or last moment of the video, and keeps the one that you see least. That takes 5 to 15 minutes for a short video on the same
-card, and about half an hour for a minute of 4K. If you want both, make the video smoother first: a loop belongs to the
-version it was made of.
-
-To remove the AI, delete that `rife` folder. The copies you made stay.
+Open KosmicEngine again, and every video has an "Improve" button. When the copy is ready, a message tells you. To remove the
+AI, delete that `rife` folder. The copies you made stay.
 
 ## Remove
 
