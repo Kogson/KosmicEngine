@@ -6,6 +6,7 @@
 use std::{
     fmt,
     os::unix::net::UnixStream,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -148,4 +149,21 @@ impl Job {
             time = STEP;
         }
     }
+}
+
+/// Does the same with all of them, on all processors at once.
+pub fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = thread::available_parallelism().map_or(4, usize::from);
+    let some = all.len().div_ceil(threads).max(1);
+    thread::scope(|scope| {
+        let work = &work;
+        let parts: Vec<_> = (all.chunks(some))
+            .map(|some| scope.spawn(move || some.iter().map(work).collect::<Vec<R>>()))
+            .collect();
+        let end = |part: thread::ScopedJoinHandle<Vec<R>>| match part.join() {
+            Ok(done) => done,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        parts.into_iter().flat_map(end).collect()
+    })
 }

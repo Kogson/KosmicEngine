@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -23,7 +22,7 @@ use kosmicengine::artist;
 use rustix::process::Pid;
 
 use crate::{
-    job::{Job, STEP},
+    job::{Job, STEP, at_once},
     read::{BLOCK, SMALL, SOFT, Soft, moved},
 };
 
@@ -288,18 +287,8 @@ impl Artist {
             let all: Vec<Soft> = files.iter().map(soft).collect::<Result<_>>()?;
             Ok(all.try_into().ok().and_then(|all| Curve::of(&all)))
         };
-        let curves: Vec<Option<Curve>> = thread::scope(|all| {
-            let threads: Vec<_> = files
-                .iter()
-                .map(|files| all.spawn(|| curve(files)))
-                .collect();
-            let end = threads.into_iter().map(|thread| {
-                thread
-                    .join()
-                    .unwrap_or_else(|_| bail!("The pictures can't be compared"))
-            });
-            end.collect::<Result<_>>()
-        })?;
+        let curves = at_once(&files, |files| curve(files)).into_iter();
+        let curves: Vec<Option<Curve>> = curves.collect::<Result<_>>()?;
         let curves: Vec<Curve> = curves.into_iter().flatten().collect();
         self.curve = Curve::middle(&curves);
         println!(

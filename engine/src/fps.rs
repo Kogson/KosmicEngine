@@ -19,6 +19,7 @@ use rustix::process::{Pid, Signal, kill_process};
 
 use crate::{
     artist::{Folder, MODEL, name, reason, save},
+    colors::Colors,
     job::STEP,
     player::Video,
     read::loops,
@@ -416,8 +417,6 @@ impl Writer {
 pub struct Job {
     pub config: Config,
     pub id: String,
-    /// It makes a loop, see [`crate::around`].
-    around: bool,
     screen: Screen,
     /// Nobody rings it, but the screen wants to have one.
     bell: UnixStream,
@@ -444,8 +443,7 @@ pub fn notify(what: &str, more: &str) {
 /// It should end before it is done.
 pub struct Stopped;
 
-/// `around`: a loop, and not more pictures a second
-pub fn make(id: &str, around: bool) -> Result<()> {
+pub fn make(id: &str) -> Result<()> {
     let config = crate::config()?;
     let now = config.get::<Option<Making>>("making").ok().flatten();
     ensure!(
@@ -456,7 +454,6 @@ pub fn make(id: &str, around: bool) -> Result<()> {
     let mut job = Job {
         config,
         id: id.into(),
-        around,
         screen: Screen::new()?,
         bell,
         done: 0.0,
@@ -467,7 +464,7 @@ pub fn make(id: &str, around: bool) -> Result<()> {
         drew: false,
     };
     job.tell(None)?;
-    match if around { job.go_around() } else { job.run() } {
+    match job.run() {
         Ok(Ok(())) => job.config.set("making", None::<Making>)?,
         Ok(Err(Stopped)) => {}
         Err(err) => {
@@ -490,7 +487,7 @@ impl Job {
             frames: self.frames,
             process: std::process::id(),
             problem,
-            around: self.around,
+            around: false,
         };
         if self.told.as_ref() != Some(&new) {
             self.config.set("making", Some(&new))?;
@@ -776,78 +773,6 @@ impl Job {
     }
 }
 
-/// How a video stores its colors: as brightness and two differences to it. The AI wants red, green and blue. GStreamer is up
-/// to three of 255 steps off on the way there, and what it adds on the way back does not make that good.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Colors {
-    /// How much of the brightness is red and blue
-    red: f32,
-    blue: f32,
-    /// Where black is, how far white is from it, and how far the differences go
-    black: f32,
-    white: f32,
-    most: f32,
-    /// What GStreamer calls it
-    name: String,
-}
-
-impl Colors {
-    pub fn new(colors: &gst_video::VideoColorimetry) -> Self {
-        let (red, blue) = colors.matrix().kr_kb().unwrap_or((0.2126, 0.0722));
-        let full = colors.range() == gst_video::VideoColorRange::Range0_255;
-        let (black, white, most) = if full {
-            (0.0, 255.0, 255.0)
-        } else {
-            (16.0, 219.0, 224.0)
-        };
-        Self {
-            red: red as f32,
-            blue: blue as f32,
-            black,
-            white,
-            most,
-            name: colors.to_string(),
-        }
-    }
-
-    /// From three planes, 8 bits each
-    pub fn rgb(&self, planes: &[u8]) -> Vec<u8> {
-        let (light, rest) = planes.split_at(planes.len() / 3);
-        let (blues, reds) = rest.split_at(light.len());
-        let mut rgb = Vec::with_capacity(planes.len());
-        for ((light, blue), red) in light.iter().zip(blues).zip(reds) {
-            let light = (f32::from(*light) - self.black) / self.white;
-            let r = light + 2.0 * (1.0 - self.red) * (f32::from(*red) - 128.0) / self.most;
-            let b = light + 2.0 * (1.0 - self.blue) * (f32::from(*blue) - 128.0) / self.most;
-            let g = (light - self.red * r - self.blue * b) / (1.0 - self.red - self.blue);
-            // `as` stops at 0 and 255.
-            rgb.extend([r, g, b].map(|color| (color * 255.0).round() as u8));
-        }
-        rgb
-    }
-
-    /// To three planes, 10 bits each
-    pub fn planes(&self, rgb: &[u8]) -> Vec<u8> {
-        let size = rgb.len() / 3 * 2;
-        let mut planes = vec![0; size * 3];
-        let (lights, rest) = planes.split_at_mut(size);
-        let (blues, reds) = rest.split_at_mut(size);
-        let to = (lights.chunks_exact_mut(2).zip(blues.chunks_exact_mut(2)))
-            .zip(reds.chunks_exact_mut(2));
-        for (rgb, ((light, blue), red)) in rgb.chunks_exact(3).zip(to) {
-            let [r, g, b] = [rgb[0], rgb[1], rgb[2]].map(|color| f32::from(color) / 255.0);
-            let y = self.red * r + (1.0 - self.red - self.blue) * g + self.blue * b;
-            let difference =
-                |color: f32, part: f32| 128.0 + self.most * (color - y) / (2.0 * (1.0 - part));
-            let ten = |value: f32| ((value * 4.0).round() as u16).min(1023).to_le_bytes();
-            light.copy_from_slice(&ten(self.black + self.white * y));
-            blue.copy_from_slice(&ten(difference(b, self.blue)));
-            red.copy_from_slice(&ten(difference(r, self.red)));
-        }
-        planes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,35 +901,6 @@ mod tests {
         assert_eq!(cover((1080, 1920), (1920, 1080)), (1080, 1920));
         assert_eq!(cover((3840, 1600), screen), (3456, 1440));
         assert_eq!(cover((1366, 767), screen), (1368, 768));
-    }
-
-    #[test]
-    fn colors_are_the_same_after_going_there_and_back() {
-        gst::init().unwrap();
-        for name in ["bt709", "bt601", "bt2020", "1:4:0:0"] {
-            let colors = Colors::new(&name.parse().unwrap());
-            // Only colors that exist in all of them, others are cut off
-            let lights: Vec<u8> = (80..=180).collect();
-            let size = lights.len();
-            for (blue, red) in [(128, 128), (110, 140), (150, 120), (128, 160), (100, 128)] {
-                let planes = [lights.clone(), vec![blue; size], vec![red; size]].concat();
-                let back = colors.planes(&colors.rgb(&planes));
-                for (old, new) in planes.iter().zip(back.chunks_exact(2)) {
-                    let new = f32::from(u16::from_le_bytes([new[0], new[1]])) / 4.0;
-                    assert!(
-                        (f32::from(*old) - new).abs() <= 0.75,
-                        "{name}: {old} is {new}"
-                    );
-                }
-            }
-        }
-        let colors = Colors::new(&"bt709".parse().unwrap());
-        assert_eq!(colors.rgb(&[16, 128, 128]), [0, 0, 0]);
-        assert_eq!(colors.rgb(&[235, 128, 128]), [255, 255, 255]);
-        assert_eq!(colors.rgb(&[63, 102, 240]), [255, 1, 0]);
-        let full = Colors::new(&"1:4:0:0".parse().unwrap());
-        assert_eq!(full.rgb(&[0, 128, 128]), [0, 0, 0]);
-        assert_eq!(full.rgb(&[255, 128, 128]), [255, 255, 255]);
     }
 
     /// Prints what it finds in a list of `change step sharp`.
