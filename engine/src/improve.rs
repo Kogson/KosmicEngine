@@ -31,8 +31,9 @@ use crate::{
 const ENOUGH: f64 = 0.95;
 /// A moment so near to a real picture is that picture.
 const NEAR: f64 = 0.01;
-/// What takes even longer is hardly closer to the pictures. With `cutree` small things would stand still instead of moving.
-const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14:cutree=0";
+/// What takes even longer is hardly closer to the pictures. With `cutree` small things would stand still instead of moving, and
+/// with less `psy` they would not move as evenly.
+const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14:cutree=0:psy-rd=4:psy-rdoq=2";
 /// It looks for a loop in small pictures, and then draws the best ones once more in full size.
 const SMALL: (u32, u32) = (640, 360);
 const BEST: usize = 3;
