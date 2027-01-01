@@ -37,7 +37,7 @@ gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_24"
 cosmic-config = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["macro"] }
 rustix = { version = "1", features = ["event", "fs", "process"], optional = true }
 libc = { version = "0.2", optional = true }
-image = { version = "0.25.10", default-features = false, features = ["gif", "png"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "pnm"], optional = true }
 ron = "0.12"
 sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }

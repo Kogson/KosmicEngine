@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use image::{
-    RgbImage,
+    ImageReader, RgbImage,
     imageops::{grayscale, thumbnail},
 };
 use kosmicengine::artist;
@@ -273,11 +273,7 @@ impl Artist {
         let mut drawing = self.start(job, &moments)?;
         self.finish(job, &mut drawing, done)?;
         let soft = |file: &PathBuf| -> Result<Soft> {
-            let small = thumbnail(
-                &image::open(file)?.into_rgb8(),
-                SMALL.0 as u32,
-                SMALL.1 as u32,
-            );
+            let small = thumbnail(&read(file)?, SMALL.0 as u32, SMALL.1 as u32);
             Ok(Soft::new(&grayscale(&small), SMALL.0, SOFT))
         };
         let new = drawing.folder.0.join("new");
@@ -313,10 +309,9 @@ impl Drawing {
     /// What was drawn for a moment. Nothing if it is broken: graphics cards make a black picture now and then.
     pub fn picture(&self, moment: usize) -> Option<RgbImage> {
         let new = self.folder.0.join("new");
-        let picture = image::open(name(&new, self.slots[moment] + 1)).ok()?;
+        let picture = read(&name(&new, self.slots[moment] + 1)).ok()?;
         let near = &self.wishes[moment].near;
-        let fits = |picture: &RgbImage| !broken(&coarse(picture), [&near[0], &near[1]]);
-        Some(picture.into_rgb8()).filter(fits)
+        (!broken(&coarse(&picture), [&near[0], &near[1]])).then_some(picture)
     }
 }
 
@@ -354,6 +349,12 @@ fn name(folder: &Path, picture: usize) -> PathBuf {
 fn save(picture: &[u8], (width, height): (u32, u32), to: &Path) -> Result<()> {
     let head = format!("P6 {width} {height} 255\n");
     Ok(fs::write(to, [head.as_bytes(), picture].concat())?)
+}
+
+/// A picture that the AI got, or one that it drew. Only what is in the file tells which one it is.
+fn read(file: &Path) -> Result<RgbImage> {
+    let file = ImageReader::open(file)?.with_guessed_format()?;
+    Ok(file.decode()?.into_rgb8())
 }
 
 /// How bright a picture is in each of its parts
@@ -547,6 +548,20 @@ mod tests {
         ] {
             off(&parts);
         }
+    }
+
+    #[test]
+    fn pictures_can_be_read_whoever_made_them() {
+        let folder = std::env::temp_dir().join(format!("kosmicengine-read-{}", std::process::id()));
+        let folder = Folder::new(folder).unwrap();
+        let picture = RgbImage::from_fn(7, 5, |x, y| image::Rgb([x as u8, y as u8, 200]));
+        let file = name(&folder.0, 1);
+        save(&picture, picture.dimensions(), &file).unwrap();
+        assert_eq!(read(&file).unwrap(), picture);
+        picture.save(&file).unwrap(); // as the AI does it
+        assert_eq!(read(&file).unwrap(), picture);
+        fs::write(&file, "nothing").unwrap();
+        assert!(read(&file).is_err());
     }
 
     #[test]
