@@ -13,7 +13,8 @@ if [ -z "${KOSMIC:-}" ] && [ -x "$kosmic/remove.sh" ] && grep -qx kosmicengine "
 fi
 
 # Before everything else: if the wallpaper from before can't be brought back, nothing is removed.
-systemctl --user stop kosmicengine-smooth 2>/dev/null || true
+systemctl --user stop kosmicengine-improve 2>/dev/null || true
+systemctl --user stop kosmicengine-smooth 2>/dev/null || true # its name in older versions
 systemctl --user disable --now kosmicengine.path 2>/dev/null || true # first, or it starts it again
 systemctl --user disable --now kosmicengine 2>/dev/null || true
 # If the program is gone, that worked already and something later failed.

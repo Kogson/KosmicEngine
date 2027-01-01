@@ -18,7 +18,7 @@ use image::{
     RgbImage,
     imageops::{FilterType, resize},
 };
-use kosmicengine::{Wallpaper, frames};
+use kosmicengine::{Wallpaper, frames, workshop};
 
 use crate::{
     artist::{Artist, Drawing, Folder, Moment},
@@ -190,7 +190,10 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     let file = wallpaper.original().context("Its file is gone")?;
     let folder = file.parent().context("It has no folder")?;
     let work = Folder::new(folder.join("making"))?;
-    let in_memory = shared_memory().and_then(|folder| Artist::new(folder).ok());
+    // The AI makes many GB of pictures, and disks are slow for that and wear out.
+    let memory = workshop();
+    let enough = available() > Some(MEMORY) && free(Path::new("/dev/shm"))? > MEMORY;
+    let in_memory = enough.then(|| Artist::new(memory).ok()).flatten();
     let mut artist = in_memory.map_or_else(|| Artist::new(work.0.join("artist")), Ok)?;
     ensure!(
         free(folder)? > SPACE,
@@ -325,14 +328,6 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
         .args([format!("{name} is improved"), told])
         .status();
     Ok(None)
-}
-
-/// Where the AI works if there is enough memory. It makes many GB of pictures, for which disks are slow and wear out.
-fn shared_memory() -> Option<PathBuf> {
-    let folder = Path::new("/dev/shm");
-    let enough = available()? > MEMORY && free(folder).ok()? > MEMORY;
-    let user = rustix::process::getuid().as_raw();
-    enough.then(|| folder.join(format!("kosmicengine-{user}")))
 }
 
 /// How much memory programs can still have

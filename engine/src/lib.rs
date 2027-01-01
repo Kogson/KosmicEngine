@@ -9,6 +9,7 @@ use std::{
     collections::HashSet,
     hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::RangeInclusive,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -55,15 +56,15 @@ pub struct Making {
     pub problem: Option<String>,
     /// It ended without a copy, because there was nothing to improve.
     pub note: Option<String>,
-    /// It gets a loop, and not more pictures a second.
-    pub around: bool,
 }
 
 impl Making {
     /// It may have ended without a word, for example with the PC.
     pub fn goes_on(&self) -> bool {
         let name = std::fs::read_to_string(format!("/proc/{}/comm", self.process));
-        self.problem.is_none() && name.is_ok_and(|name| name.trim() == "kosmicengine")
+        self.problem.is_none()
+            && self.note.is_none()
+            && name.is_ok_and(|name| name.trim() == "kosmicengine")
     }
 }
 
@@ -265,16 +266,9 @@ pub struct Wallpaper {
     pub looped: String,
 }
 
-const AROUND: &str = "-around.mp4";
-
-/// The name of the copy of a video that goes around
-pub fn around(file: &Path) -> PathBuf {
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    file.with_file_name(format!("{name}{AROUND}"))
-}
-
+/// Whether the end of this copy goes over into its start
 pub fn is_around(file: &Path) -> bool {
-    file.to_string_lossy().ends_with(AROUND)
+    file.to_string_lossy().ends_with("-around.mp4")
 }
 
 pub fn frames((from, to): (f32, f32)) -> String {
@@ -320,39 +314,8 @@ impl Wallpaper {
         COPIES.iter().any(|copy| name == Some(copy.as_ref()))
     }
 
-    /// The copy with more pictures a second, next to the original
-    pub fn smooth(&self) -> PathBuf {
-        Path::new(&self.file).with_file_name("smooth.mp4")
-    }
-
-    /// Also when it goes around
-    pub fn is_smooth(&self) -> bool {
-        let smooth = self.smooth();
-        let file = Path::new(&self.file);
-        file == smooth || file == around(&smooth)
-    }
-
-    /// The copy of what plays now whose end goes over into its start
-    pub fn around(&self) -> PathBuf {
-        let file = Path::new(&self.file);
-        if self.is_around() {
-            file.into()
-        } else {
-            around(file)
-        }
-    }
-
     pub fn is_around(&self) -> bool {
         is_around(Path::new(&self.file))
-    }
-
-    /// What that copy was made of
-    pub fn straight(&self) -> Option<PathBuf> {
-        match (self.is_around(), self.is_smooth()) {
-            (false, _) => Some(self.file.clone().into()),
-            (true, true) => Some(self.smooth()),
-            (true, false) => self.original(),
-        }
     }
 
     /// The file that was added
@@ -478,6 +441,12 @@ pub fn artist() -> PathBuf {
     folder().with_file_name("rife")
 }
 
+/// Where it puts its pictures while it works, if there is enough memory for them
+pub fn workshop() -> PathBuf {
+    let user = std::fs::metadata("/proc/self").map_or(0, |this| this.uid());
+    format!("/dev/shm/kosmicengine-{user}").into()
+}
+
 /// COSMIC's settings
 pub fn cosmic() -> PathBuf {
     home("XDG_CONFIG_HOME", ".config").join("cosmic")
@@ -511,36 +480,6 @@ mod tests {
     fn the_program_is_next_to_the_wallpapers() {
         assert_eq!(program().parent(), folder().parent());
         assert!(program().ends_with("kosmicengine/kosmicengine"));
-    }
-
-    #[test]
-    fn every_version_of_a_video_has_its_own_loop() {
-        let folder =
-            std::env::temp_dir().join(format!("kosmicengine-around-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let original = folder.join("wallpaper.webm");
-        std::fs::write(&original, "").unwrap();
-        let of = |file: &Path| Wallpaper {
-            file: file.to_str().unwrap().into(),
-            ..Wallpaper::default()
-        };
-        let smooth = folder.join("smooth.mp4");
-        for (straight, is_smooth, name) in [
-            (&original, false, "wallpaper-around.mp4"),
-            (&smooth, true, "smooth-around.mp4"),
-        ] {
-            let plays = of(straight);
-            assert_eq!(plays.around(), folder.join(name));
-            assert_eq!((plays.is_around(), plays.is_smooth()), (false, is_smooth));
-            assert_eq!(plays.straight().as_ref(), Some(straight));
-            let plays = of(&plays.around());
-            assert_eq!(plays.around(), folder.join(name));
-            assert_eq!((plays.is_around(), plays.is_smooth()), (true, is_smooth));
-            assert_eq!(plays.straight().as_ref(), Some(straight));
-            assert_eq!(plays.original().as_ref(), Some(&original));
-            assert_eq!(plays.smooth(), smooth);
-        }
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
