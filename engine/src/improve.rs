@@ -31,8 +31,8 @@ use crate::{
 const ENOUGH: f64 = 0.95;
 /// A moment so near to a real picture is that picture.
 const NEAR: f64 = 0.01;
-/// What takes even longer is hardly closer to the pictures.
-const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14";
+/// What takes even longer is hardly closer to the pictures. With `cutree` small things would stand still instead of moving.
+const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14:cutree=0";
 /// It looks for a loop in small pictures, and then draws the best ones once more in full size.
 const SMALL: (u32, u32) = (640, 360);
 const BEST: usize = 3;
@@ -809,9 +809,17 @@ fn check(
     let rate = rate / every as f64;
     // Each step leads to a picture from the one before it, and the first one from the last one.
     let way = (way.start / every).max(1)..(way.end.div_ceil(every) + 1).min(steps.len());
-    let near = read::near(rate);
-    let smooth = goes_on(&steps, 0..1, near) && (way.is_empty() || goes_on(&steps, way, near));
+    let fade = shown.iter().any(|shown| shown.other.is_some());
+    let smooth = no_jump(&steps, way, fade, read::near(rate));
     Ok((read::still(&steps, rate), smooth))
+}
+
+/// Whether nobody sees a step where the copy starts again and on the `way` there. While a `fade` mixes two pictures, a bit more
+/// may change, but not all at once.
+fn no_jump(steps: &[Step], way: Range<usize>, fade: bool, near: usize) -> bool {
+    let mut each = [0].into_iter().chain(way.clone().filter(|_| fade));
+    each.all(|at| goes_on(steps, at..at + 1, near))
+        && (fade || way.is_empty() || goes_on(steps, way, near))
 }
 
 #[cfg(test)]
@@ -936,6 +944,31 @@ mod tests {
         // From the last one it goes on to the first one.
         let last = shown.last().unwrap().one;
         assert_eq!((last.from, last.to), (95, 1));
+    }
+
+    #[test]
+    fn a_fade_may_move_more_but_not_jump() {
+        // In the middle third everything moves up to 1.6 times as much.
+        let far = |at: usize| match at {
+            20..40 => 1.0 + 0.6 * ((at - 20) as f32 * 0.157).sin(),
+            _ => 1.0,
+        };
+        let step = |at| Step {
+            far: far(at),
+            all: far(at),
+            ..Step::default()
+        };
+        let mut steps: Vec<Step> = (0..60).map(step).collect();
+        assert!(no_jump(&steps, 20..40, true, 12));
+        // The AI would draw something that is too fast.
+        assert!(!no_jump(&steps, 20..40, false, 12));
+        assert!(no_jump(&steps, 0..0, false, 12));
+        steps[30].far = 2.5;
+        assert!(!no_jump(&steps, 20..40, true, 12));
+        // Where it starts again, nothing may jump either.
+        steps[30].far = 1.6;
+        steps[0].far = 2.5;
+        assert!(!no_jump(&steps, 20..40, true, 12));
     }
 
     #[test]
