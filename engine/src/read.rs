@@ -179,7 +179,7 @@ impl Picture {
 
 /// The pictures of a video that are really different. Many with 60 pictures a second have only 24 of them, and show each of
 /// them two or three times.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Film {
     /// Their numbers in the file. One that stands still for longer is there twice.
     pub pictures: Vec<usize>,

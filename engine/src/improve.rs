@@ -10,6 +10,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,7 +25,7 @@ use crate::{
     loops::{Output, cover, mix},
     player::{Video, its_picture},
     read::{self, Film, Step, goes_on},
-    ways::{Kind, choices, needed, pace, seen, smooth},
+    ways::{Kind, choices, needed, pace, seen, smooth, sudden},
 };
 
 /// A film with so many of the pictures that the screen can show has enough. It only gets a loop.
@@ -34,9 +35,16 @@ const NEAR: f64 = 0.01;
 /// What takes even longer is hardly closer to the pictures. With `cutree` small things would stand still instead of moving, and
 /// with less `psy` they would not move as evenly.
 const ENCODER: &str = "x265enc speed-preset=slow option-string=crf=14:cutree=0:psy-rd=4:psy-rdoq=2";
-/// It looks for a loop in small pictures, and then draws the best ones once more in full size.
+/// It looks for a loop in small pictures, and then draws the best ones once more in full size. The best fades of each length
+/// take part too.
 const SMALL: (u32, u32) = (640, 360);
 const BEST: usize = 3;
+const LAST: usize = 8;
+/// So large are the pictures in which it looks how sudden they are. Seeing all of a hard cut is as bad as resting for so many
+/// steps, and less than that nobody sees at all.
+const MIDDLE: (u32, u32) = (1280, 720);
+const CUT: f32 = 4.0;
+const NOTHING: f32 = 0.05;
 /// So many pixels of the copy are made in one go. Twice as many have to fit into memory or on the disk. With less, starting the
 /// AI would take too much of the time.
 const BATCH: usize = 100 * 2560 * 1440;
@@ -178,9 +186,10 @@ impl Share {
 }
 
 /// The video, and what was found in it
+#[derive(Clone)]
 struct Original {
     file: PathBuf,
-    steps: Vec<Step>,
+    steps: Arc<[Step]>,
     film: Film,
     colors: Colors,
     /// Of the copy
@@ -230,7 +239,7 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     let large = f64::from(size.0 * size.1) / f64::from(2560 * 1440);
     let share = Share([
         pictures * 0.01,
-        20.0,
+        40.0,
         length * fastest * 0.11 * large,
         length * 0.6,
     ]);
@@ -264,7 +273,7 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     let samples = samples(&film, &steps);
     let mut video = Original {
         file,
-        steps,
+        steps: steps.into(),
         film,
         colors,
         size,
@@ -549,15 +558,27 @@ fn find(
     }
 
     let mut best: Option<(f32, Ring, Way<RgbImage>)> = None;
-    let (mut drawn, mut faded) = (0, 0);
+    let (mut drawn, mut faded) = (0, Vec::new());
     artist.forget(|_| false)?;
     let mut source = video.source()?;
+    let mut small = Original {
+        size: cover(video.size, MIDDLE),
+        ..video.clone()
+    };
+    let mut cut = 0.0;
+    if !ways.is_empty() {
+        let (first, last, gap) = (0, all - 1, 0.0);
+        let plain = Ring { first, last, gap };
+        cut = eye(job, artist, &mut small, plain, Vec::new(), done(0.5))?;
+        println!("  without a way, so much is sudden: {cut:.2}");
+    }
     for at in order {
         let (choice, way) = &ways[at];
         let (first, last) = (choice.start, all - 1 - choice.end);
+        let so_far = done(0.5 + 0.5 * (drawn + faded.len() + 1) as f64 / (LAST + 1) as f64);
         let (seen, gap, way) = match choice.kind {
-            Kind::Fade(steps) if faded == 0 => {
-                faded += 1;
+            Kind::Fade(steps) if !faded.contains(&steps) => {
+                faded.push(steps);
                 (judged[at], -(steps as f64), Vec::new())
             }
             // Large movements the AI draws in another way than small ones.
@@ -573,8 +594,7 @@ fn find(
                 video.give(artist, &mut source, from)?;
                 video.give(artist, &mut source, to)?;
                 let wanted: Vec<Moment> = self::way(from, to, gap).collect();
-                let so_far = 0.5 + 0.5 * drawn as f64 / BEST as f64;
-                let large = artist.pictures(job, &wanted, &|_| done(so_far))?;
+                let large = artist.pictures(job, &wanted, &|_| so_far)?;
                 let way: Result<Vec<Vec<u8>>> = at_once(&large, light).into_iter().collect();
                 let way = way?;
                 let way = slices(&way);
@@ -594,9 +614,21 @@ fn find(
             }
             _ => continue,
         };
-        println!("  in full size {choice:?}, {gap:.2} steps: {seen:.2}");
+        let ring = Ring { first, last, gap };
+        let mut left = 0.0;
+        if cut > NOTHING {
+            let smaller = |(time, rgb): &(f64, RgbImage)| -> Result<(f64, Vec<u8>)> {
+                let ten = colors.planes(rgb, rgb.width() as usize);
+                Ok((*time, smaller(&ten, rgb.dimensions(), small.size)?))
+            };
+            let way: Result<Way> = way.iter().map(smaller).collect();
+            (small.film, small.drawn) = (film.clone(), Vec::new());
+            left = eye(job, artist, &mut small, ring, way?, so_far)? / cut;
+        }
+        println!("  in full size {choice:?}, {gap:.2} steps: {seen:.2}, and {left:.2} of a cut");
+        let seen = seen + left * CUT;
         if best.as_ref().is_none_or(|(least, ..)| seen < *least) {
-            best = Some((seen, Ring { first, last, gap }, way));
+            best = Some((seen, ring, way));
         }
     }
     let Some((_, ring, way)) = best else {
@@ -618,6 +650,74 @@ fn find(
         (*time, whole(colors, drawn, [&lost[0], &lost[1]], part))
     });
     Ok((ring, way.collect()))
+}
+
+/// How sudden a way around is for an eye. It gets to see what the copy would show there, but in the size of `small`, and not
+/// more pictures a second than it takes.
+fn eye(
+    job: &mut Job,
+    artist: &mut Artist,
+    small: &mut Original,
+    ring: Ring,
+    way: Way,
+    done: f64,
+) -> Result<f32> {
+    const RATE: f64 = 60.0;
+    /// So much of the film comes before and after it, in seconds.
+    const BESIDE: f64 = 0.7;
+    let ring = small.add(ring, way);
+    let (film, rate) = (&small.film, small.film.rate.max(RATE));
+    // From the middle on, the end comes first, then the way, and then the start.
+    let middle = (ring.first + ring.last) / 2;
+    let shown = plan(film, &ring, middle, rate);
+    let middle = film.pictures[middle];
+    let end = shown.iter().position(|shown| shown.one.from < middle);
+    let end = end.unwrap_or(shown.len());
+    let begin = shown[..end].iter().position(|shown| {
+        let drawn = shown.one.to >= small.steps.len();
+        shown.other.is_some() || drawn || shown.one.to < middle
+    });
+    let begin = begin.unwrap_or(end);
+    let beside = (BESIDE * rate) as usize;
+    let from = begin.saturating_sub(beside);
+    let shown = &shown[from..(end + beside).min(shown.len())];
+
+    artist.forget(|_| false)?;
+    let bright = |ten: &[u8]| ten[..ten.len() / 3 * 2].to_vec();
+    let width = small.size.0 as usize;
+    let both = (shown.iter()).flat_map(|shown| [Some(shown.one), shown.other.map(|other| other.0)]);
+    let needed: BTreeSet<usize> = both
+        .flatten()
+        .flat_map(|moment| [moment.from, moment.to])
+        .collect();
+    let (mut source, mut real) = (small.source()?, HashMap::new());
+    for picture in needed {
+        job.go_on(done)?;
+        let ten = source.picture(picture)?;
+        artist.give(picture, &image(small.colors.rgb(&ten, width), small.size)?)?;
+        real.insert(picture, bright(&ten));
+    }
+    let wanted: Vec<Moment> = moments(shown).collect();
+    let drawn = artist.pictures(job, &wanted, &|_| done)?;
+    artist.forget(|_| false)?;
+    let drawn = at_once(&drawn, |rgb| bright(&small.colors.planes(rgb, width)));
+    let mut drawn = drawn.into_iter();
+    let mut picture = |moment: Moment| {
+        let picture = match moment.from == moment.to {
+            true => real.get(&moment.from).cloned(),
+            false => drawn.next(),
+        };
+        picture.context("A picture is missing")
+    };
+    let mut pictures = Vec::new();
+    for shown in shown {
+        let mut one = picture(shown.one)?;
+        if let Some((other, part)) = shown.other {
+            mix(&mut one, &picture(other)?, part as f32)?;
+        }
+        pictures.push(eight(&one));
+    }
+    Ok(sudden(&pictures, begin - from..end - from, rate))
 }
 
 /// What is between two pictures that are so many steps apart
@@ -1180,7 +1280,7 @@ mod tests {
         film.cuts = vec![4, 8];
         let mut video = Original {
             file: PathBuf::new(),
-            steps: vec![Step::default(); 20],
+            steps: vec![Step::default(); 20].into(),
             film,
             colors: Colors::new(&"bt709".parse().unwrap()),
             size: (4, 2),
@@ -1254,7 +1354,7 @@ mod tests {
             let video = Original {
                 file,
                 film: read::film(&steps, video.rate(), 0.5),
-                steps,
+                steps: steps.into(),
                 colors,
                 size: (wide, high),
                 drawn: vec![vec![7]],

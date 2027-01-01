@@ -2,6 +2,8 @@
 
 //! Finds the way from the end of a film to its start that is seen least. What is worth a try comes from small pictures.
 
+use std::ops::Range;
+
 use crate::{
     job::at_once,
     read::{Soft, moved},
@@ -339,6 +341,46 @@ pub fn pace(before: &[&[u8]], way: &[&[u8]], after: &[&[u8]], width: usize) -> V
     pace.collect()
 }
 
+/// How much more changes at once on a way than usual, for an eye. 0 is not more. The film beside it has to be in `pictures`
+/// too, and they have to be close together, 60 a second or more: when small things jump further than their own size, others in
+/// other places look as if they had moved on.
+pub fn sudden(pictures: &[Vec<u8>], way: Range<usize>, rate: f64) -> f32 {
+    /// An eye is slow. It sees best what changes within a time between these two, in seconds.
+    const TIMES: [f64; 2] = [0.015, 0.03];
+    /// So long it takes until the first picture is nothing new any more, and until the last one of the way is over.
+    const BEGINS: f64 = 0.2;
+    const ENDS: f64 = 0.15;
+    let stays = TIMES.map(|time| (-1.0 / (rate * time)).exp() as f32);
+    let first = pictures[0].iter().map(|light| [f32::from(*light); 4]);
+    let mut eye: Vec<[f32; 4]> = first.collect();
+    let changes = pictures.iter().map(|picture| {
+        let mut all = 0.0;
+        for (eye, light) in eye.iter_mut().zip(picture) {
+            let light = f32::from(*light);
+            eye[0] = light + (eye[0] - light) * stays[0];
+            eye[1] = eye[0] + (eye[1] - eye[0]) * stays[0];
+            eye[2] = light + (eye[2] - light) * stays[1];
+            eye[3] = eye[2] + (eye[3] - eye[2]) * stays[1];
+            all += f64::from((eye[1] - eye[3]).powi(2));
+        }
+        (all / picture.len() as f64).sqrt() as f32
+    });
+    let changes: Vec<f32> = changes.collect();
+    let count = |time: f64| (time * rate) as usize;
+    let end = (way.end + count(ENDS)).min(changes.len());
+    let mut usual = [
+        &changes[count(BEGINS).min(way.start)..way.start],
+        &changes[end..],
+    ]
+    .concat();
+    usual.sort_by(f32::total_cmp);
+    let Some(high) = usual.get(usual.len() * 49 / 50) else {
+        return 0.0;
+    };
+    let most = changes[way.start..end].iter().copied().fold(0.0, f32::max);
+    (most / high.max(NOISE) - 1.0).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +528,57 @@ mod tests {
         // On half the time it would have to be twice as fast.
         let fast = pace(&[dots(25.5)]);
         assert!((mean(&fast) - 2.5).abs() < 0.3, "{fast:?}");
+    }
+
+    /// Calm snow. In another `fall` every flake is somewhere else.
+    fn snow(fall: usize, picture: f32) -> Vec<u8> {
+        let flake = |at: usize| {
+            let (x, y) = (
+                (at + fall * 977) as f32 * 76.3,
+                at as f32 * 47.9 + picture * 0.7,
+            );
+            (x.rem_euclid(WIDE as f32), y.rem_euclid(180.0))
+        };
+        spots(&(0..150).map(flake).collect::<Vec<_>>(), 1.5, 90.0)
+    }
+
+    #[test]
+    fn an_eye_sees_that_all_flakes_are_others() {
+        let film = |fall: usize, from: i32, to: i32| -> Vec<Vec<u8>> {
+            (from..to).map(|at| snow(fall, at as f32)).collect()
+        };
+        let sudden = |before: Vec<Vec<u8>>, way: Vec<Vec<u8>>, after: Vec<Vec<u8>>| {
+            let on_it = before.len()..before.len() + way.len();
+            sudden(&[before, way, after].concat(), on_it, 60.0)
+        };
+        let cut = sudden(film(0, 0, 42), vec![], film(1, 0, 42));
+        assert!(cut > 0.2, "{cut}");
+        // In two pictures the old ones go and the new ones come.
+        let quick = [0.3, 0.7].map(|part| mixed(&snow(0, 41.0), &snow(1, 0.0), part));
+        let quick = sudden(film(0, 0, 42), quick.into(), film(1, 0, 42));
+        assert!(quick > cut * 0.5, "{quick} of {cut}");
+        // Both fall for a third of a second.
+        let fade = |at: i32| {
+            let part = smooth(f64::from(at) / 20.0) as f32;
+            mixed(&snow(0, (41 + at) as f32), &snow(1, (at - 20) as f32), part)
+        };
+        let fade = sudden(film(0, 0, 42), (1..20).map(fade).collect(), film(1, 0, 42));
+        assert!(fade < cut * 0.2, "{fade} of {cut}");
+        let goes_on = sudden(film(0, 0, 42), film(0, 42, 46), film(0, 46, 88));
+        assert!(goes_on < cut * 0.2, "{goes_on} of {cut}");
+    }
+
+    #[test]
+    fn without_anything_usual_nothing_is_sudden() {
+        let film = [snow(0, 0.0), snow(1, 0.0)];
+        assert_eq!(sudden(&film, 1..1, 60.0), 0.0);
+        // Nothing moves, and then a few numbers are rounded in another way.
+        let mut still = vec![snow(0, 0.0); 60];
+        still[30]
+            .iter_mut()
+            .step_by(200)
+            .for_each(|light| *light += 1);
+        assert_eq!(sudden(&still, 30..31, 60.0), 0.0);
     }
 
     #[test]
