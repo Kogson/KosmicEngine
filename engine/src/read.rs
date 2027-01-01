@@ -323,7 +323,7 @@ fn second(steps: &[Step], at: usize) -> f64 {
 fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec<f64> {
     /// So many blocks have to say something.
     const ENOUGH: usize = 20;
-    /// Further than that no picture is moved, in steps.
+    /// Further than that no picture is moved, in steps. If the next one is closer, it is less, so none overtakes another.
     const MOST: f64 = 0.35;
     let all = times.len();
     if all < 4 {
@@ -377,10 +377,12 @@ fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec
             *moved -= slope / 4.1;
         }
     }
-    let moved = times.iter().zip(moved);
-    let new: Vec<f64> = moved
-        .map(|(time, moved)| time + moved.clamp(-MOST, MOST))
-        .collect();
+    let room = |gap: Option<&f64>| MOST * gap.map_or(1.0, |gap| gap.min(1.0));
+    let new = moved.iter().enumerate().map(|(at, moved)| {
+        let before = old.get((at + all - 1) % all);
+        times[at] + moved.clamp(-room(before), room(old.get(at)))
+    });
+    let new: Vec<f64> = new.collect();
 
     // How much faster or slower everything gets from one step to the next
     let far = |way: &Vec<[f32; 2]>| {
@@ -1519,6 +1521,17 @@ mod tests {
     }
 
     /// Where the film waits for a moment, the real ones can go on at the other places.
+    #[test]
+    fn no_picture_overtakes_the_next_one() {
+        // Two are close to each other, and the movement around them is uneven.
+        let times = [0.0, 1.0, 1.13, 2.13, 3.13, 4.13, 5.13];
+        let far = [0.67, 0.11, 1.40, 0.80, 0.66, 1.23];
+        let ways = far.map(|far| vec![[far * 3.0, 0.0]; 576]);
+        let new = true_times(&ways, &times, None);
+        assert!(new != times, "nothing is moved");
+        assert!(new.is_sorted_by(|one, next| one + 0.03 < *next), "{new:?}");
+    }
+
     #[test]
     fn finds_the_real_ones_after_a_stop() {
         // What each picture shows, in steps of the film. Those in the middle between two are made up.

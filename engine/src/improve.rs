@@ -112,7 +112,7 @@ fn plan(film: &Film, ring: &Ring, from: usize, rate: f64) -> Vec<Shown> {
         let next = film.times.partition_point(|other| *other <= time);
         let next = next.clamp(ring.first + 1, ring.last);
         let times = [film.times[next - 1], film.times[next]];
-        let part = (time - times[0]) / (times[1] - times[0]);
+        let part = (time - times[0]) / (times[1] - times[0]).max(f64::MIN_POSITIVE);
         // Something else comes after a cut, and until then it stands still.
         let cut = film.cuts.contains(&(next - 1)) && part <= 1.0 - NEAR;
         between(next - 1, next, if cut { 0.0 } else { part })
@@ -1053,6 +1053,22 @@ mod tests {
             assert_eq!((shown.one.from, shown.one.to), (3, 3), "{at}");
         }
         assert_eq!((shown[61].one.from, shown[61].one.to), (3, 5));
+    }
+
+    #[test]
+    fn two_can_have_the_same_time() {
+        // Where a video stopped for a moment, they can come closer than a picture of the copy.
+        let film = film([0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 5.0].into_iter());
+        for (first, last) in [(0, 7), (2, 6), (3, 5)] {
+            let ring = Ring {
+                first,
+                last,
+                gap: 1.0,
+            };
+            for shown in plan(&film, &ring, first, 24.0) {
+                assert_eq!(shown.one.from, shown.one.to, "{first}: {shown:?}");
+            }
+        }
     }
 
     #[test]
