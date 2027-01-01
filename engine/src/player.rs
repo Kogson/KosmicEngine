@@ -999,6 +999,7 @@ impl Video {
         let scale = gst::ElementFactory::make("videoscale")
             .property_from_str("method", "lanczos")
             .property("n-threads", 4_u32)
+            .property("add-borders", false) // black ones, if its shape is only rounded
             .build()?;
         let what = format!("video/x-raw, pixel-aspect-ratio=1/1, {what}");
         let sink = gst_app::AppSink::builder()
@@ -1070,18 +1071,13 @@ impl Video {
         Some(gst_video::VideoInfo::from_caps(&caps).ok()?.colorimetry())
     }
 
-    /// Whether its pixels are squares
-    pub fn square(&self) -> bool {
-        let caps = self.entry.current_caps();
-        let info = caps.and_then(|caps| gst_video::VideoInfo::from_caps(&caps).ok());
-        info.is_none_or(|info| info.par() == gst::Fraction::new(1, 1))
-    }
-
-    /// In pixels
+    /// In pixels, if all of them were squares
     pub fn size(&self) -> Option<(u32, u32)> {
         let caps = self.entry.current_caps()?;
-        let pixels = |name| caps.structure(0)?.get::<i32>(name).ok()?.try_into().ok();
-        Some((pixels("width")?, pixels("height")?))
+        let info = gst_video::VideoInfo::from_caps(&caps).ok()?;
+        let wide = f64::from(info.par().numer()) / f64::from(info.par().denom());
+        let width = (f64::from(info.width()) * wide).round() as u32;
+        Some((width, info.height()))
     }
 }
 

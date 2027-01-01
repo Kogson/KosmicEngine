@@ -161,7 +161,6 @@ fn write(
     go_on: &mut dyn FnMut() -> Result<bool>,
 ) -> Result<Option<ClockTime>> {
     let video = Video::open(file, FORMAT)?;
-    ensure!(video.square(), "Its pixels are no squares");
     let length = video.length.seconds_f64();
     ensure!(length >= f64::from(SHORTEST), "It is too short");
     let rate = video.rate();
@@ -434,11 +433,16 @@ mod tests {
         assert!(file.exists());
     }
 
-    /// 40 pictures in 4 seconds, from dark to bright, with a place to start at every 10
     fn ramp(to: &Path) {
+        ramp_of("1/1", to);
+    }
+
+    /// 40 pictures in 4 seconds, from dark to bright, with a place to start at every 10. `pixels` says how wide each of its
+    /// 64 x 64 pixels is.
+    fn ramp_of(pixels: &str, to: &Path) {
         gst::init().unwrap();
         let pipeline = gst::parse::launch(&format!(
-            "appsrc name=source format=time caps=video/x-raw,format=GRAY8,width=64,height=64,framerate=10/1 \
+            "appsrc name=source format=time caps=video/x-raw,format=GRAY8,width=64,height=64,framerate=10/1,pixel-aspect-ratio={pixels} \
              ! videoconvert ! video/x-raw,format=I420 ! x265enc key-int-max=10 option-string=crf=1:scenecut=0:open-gop=0 \
              ! h265parse ! mp4mux ! filesink location={}",
             to.display()
@@ -495,6 +499,27 @@ mod tests {
             assert!(
                 (f32::from(*seen) - expected).abs() < 3.0,
                 "{at}: {seen} is not {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_with_wide_pixels_keeps_its_shape() {
+        let folder = Folder::new("wide");
+        let (file, to) = (folder.0.join("wallpaper.mp4"), folder.0.join("copy.mp4"));
+        ramp_of("4/3", &file);
+        write(&file, 0.5, SCREEN, ENCODER, &to, &mut || Ok(true)).unwrap();
+        let video = Video::open(&to, "format=GRAY8").unwrap();
+        assert_eq!(video.size(), Some((84, 64)));
+        let (_, picture) = video.next().unwrap().unwrap();
+        let picture = picture.buffer().unwrap().map_readable().unwrap();
+        // Nothing black around it
+        let middle = picture[84 * 32 + 42];
+        for corner in [0, 83, 84 * 63, 84 * 64 - 1] {
+            assert!(
+                picture[corner].abs_diff(middle) < 3,
+                "{corner}: {}",
+                picture[corner]
             );
         }
     }
