@@ -615,7 +615,7 @@ fn find(
             _ => continue,
         };
         let ring = Ring { first, last, gap };
-        let mut left = 0.0;
+        let mut sudden = 0.0;
         if cut > NOTHING {
             let smaller = |(time, rgb): &(f64, RgbImage)| -> Result<(f64, Vec<u8>)> {
                 let ten = colors.planes(rgb, rgb.width() as usize);
@@ -623,10 +623,10 @@ fn find(
             };
             let way: Result<Way> = way.iter().map(smaller).collect();
             (small.film, small.drawn) = (film.clone(), Vec::new());
-            left = eye(job, artist, &mut small, ring, way?, so_far)? / cut;
+            sudden = eye(job, artist, &mut small, ring, way?, so_far)?;
         }
-        println!("  in full size {choice:?}, {gap:.2} steps: {seen:.2}, and {left:.2} of a cut");
-        let seen = seen + left * CUT;
+        println!("  in full size {choice:?}, {gap:.2} steps: {seen:.2}, and {sudden:.2} sudden");
+        let seen = worth(seen, sudden, cut);
         if best.as_ref().is_none_or(|(least, ..)| seen < *least) {
             best = Some((seen, ring, way));
         }
@@ -650,6 +650,14 @@ fn find(
         (*time, whole(colors, drawn, [&lost[0], &lost[1]], part))
     });
     Ok((ring, way.collect()))
+}
+
+/// How bad a way is in the end: what was `seen` of its movement, and how `sudden` it is beside a hard `cut`
+fn worth(seen: f32, sudden: f32, cut: f32) -> f32 {
+    if cut <= NOTHING {
+        return seen;
+    }
+    seen + (sudden - NOTHING).max(0.0) / cut * CUT
 }
 
 /// How sudden a way around is for an eye. It gets to see what the copy would show there, but in the size of `small`, and not
@@ -1022,6 +1030,16 @@ mod tests {
             assert_eq!(to, from + 1, "{moment:?}");
             film.times[from] + moment.part * (film.times[to] - film.times[from])
         }
+    }
+
+    #[test]
+    fn what_no_eye_sees_decides_nothing() {
+        // Both as in a video cut short. The second way leaves out more of it.
+        assert!(worth(5.66, 0.03, 2.9) < worth(5.68, 0.0, 2.9));
+        // Snow: a way on which all flakes become others, and a soft fade
+        assert!(worth(0.56, 0.13, 0.19) > worth(1.5, 0.02, 0.19));
+        // Here nobody sees even a hard cut.
+        assert_eq!(worth(0.5, 0.04, 0.05), 0.5);
     }
 
     #[test]
