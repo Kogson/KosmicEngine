@@ -200,7 +200,8 @@ fn improve(job: &mut Job) -> Result<Option<String>> {
     let work = Folder::new(folder.join("making"))?;
     // The AI makes many GB of pictures, and disks are slow for that and wear out.
     let memory = workshop();
-    let enough = available() > Some(MEMORY) && free(Path::new("/dev/shm"))? > MEMORY;
+    let room = |memory| free(memory).is_ok_and(|free| free > MEMORY);
+    let enough = available() > Some(MEMORY) && room(Path::new("/dev/shm"));
     let in_memory = enough.then(|| Artist::new(memory).ok()).flatten();
     let mut artist = in_memory.map_or_else(|| Artist::new(work.0.join("artist")), Ok)?;
     ensure!(
