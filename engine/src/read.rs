@@ -343,13 +343,16 @@ fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec
         let parts = one.iter().zip(two).map(|(one, two)| {
             let whole = [one[0] + two[0], one[1] + two[1]];
             let far = whole[0].hypot(whole[1]);
-            (far, (one[0] * whole[0] + one[1] * whole[1]) / (far * far))
+            let part = (one[0] * whole[0] + one[1] * whole[1]) / (far * far);
+            (far, part, same_way(*one, *two))
         });
-        let mut parts: Vec<(f32, f32)> = parts.collect();
+        let mut parts: Vec<(f32, f32, f32)> = parts.collect();
         parts.sort_by(|one, two| two.0.total_cmp(&one.0));
         parts.truncate(parts.len() / 5);
-        parts.retain(|(far, _)| *far > 4.0 * SLOW);
-        let mut parts: Vec<f32> = parts.into_iter().map(|(_, part)| part).collect();
+        // What does not go on in the same way may only seem to move. A lot does where the quality of the video changes, as it
+        // often does from its last picture to the first one.
+        parts.retain(|(far, _, same)| *far > 4.0 * SLOW && *same > 0.8);
+        let mut parts: Vec<f32> = parts.into_iter().map(|(_, part, _)| part).collect();
         parts.sort_by(f32::total_cmp);
         let part = |of: usize| f64::from(parts[(parts.len() - 1) * of / 4]);
         // Near to one of them, it is the first or the last one that moves.
@@ -384,7 +387,8 @@ fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec
     });
     let new: Vec<f64> = new.collect();
 
-    // How much faster or slower everything gets from one step to the next
+    // How much faster or slower everything gets from one step to the next. Most of them can be right from the beginning, so all of
+    // them count, but none for more than twice as fast.
     let far = |way: &Vec<[f32; 2]>| {
         let mut far: Vec<f32> = way.iter().map(|[x, y]| x.hypot(*y)).collect();
         far.sort_by(|one, two| two.total_cmp(one));
@@ -394,8 +398,8 @@ fn true_times(ways: &[Vec<[f32; 2]>], times: &[f64], around: Option<f64>) -> Vec
     let uneven = |gaps: &[f64]| {
         let speed = |at: usize| far[at] / gaps[at] as f32;
         let moves = (0..far.len() - 1).filter(|at| far[*at].min(far[at + 1]) > SLOW);
-        let steps = moves.map(|at| (speed(at + 1) / speed(at)).log2().abs());
-        middle(&steps.collect::<Vec<_>>())
+        let steps = moves.map(|at| (speed(at + 1) / speed(at)).log2().abs().min(1.0));
+        steps.sum::<f32>()
     };
     if uneven(&gaps(&new)) < uneven(&old) * 0.95 {
         new
@@ -795,9 +799,8 @@ impl Film {
             way(steps, real[two], *real.get(three)?),
         );
         let same = before.iter().zip(&after).map(|(one, two)| {
-            let (far, other) = (one[0].hypot(one[1]), two[0].hypot(two[1]));
-            let same = (one[0] * two[0] + one[1] * two[1]) / (far * other).max(f32::MIN_POSITIVE);
-            (far + other, same)
+            let far = one[0].hypot(one[1]) + two[0].hypot(two[1]);
+            (far, same_way(*one, *two))
         });
         let mut same: Vec<(f32, f32)> = same.collect();
         same.sort_by(|one, two| two.0.total_cmp(&one.0));
@@ -821,6 +824,12 @@ impl Film {
         let part = f64::from(far(start, at - 1) / far(start, next));
         Some((times[start] + (long - waited) * part, waited))
     }
+}
+
+/// 1 if two movements go the same way, 0 if the one goes across the other, and -1 if it goes back
+fn same_way(one: [f32; 2], two: [f32; 2]) -> f32 {
+    let far = one[0].hypot(one[1]) * two[0].hypot(two[1]);
+    (one[0] * two[0] + one[1] * two[1]) / far.max(f32::MIN_POSITIVE)
 }
 
 /// How far everything moves from a picture of the video to a later one. They are a ring.
@@ -1569,18 +1578,39 @@ mod tests {
 
     #[test]
     fn true_times_follow_the_movement() {
-        // Every second one is a third of a step late, as in videos that had another rhythm before.
-        let late = |at: usize| at as f64 + if at % 2 == 1 { 0.33 } else { 0.0 };
-        let film = film(&filmed_at(&(0..120).map(late).collect::<Vec<_>>()));
-        assert_eq!(film.pictures.len(), 120);
-        assert_eq!(film.around, Some(120.0));
-        for (at, two) in film.times.windows(2).enumerate() {
-            let gap = late(at + 1) - late(at);
-            assert!((two[1] - two[0] - gap).abs() < 0.03, "{at}: {two:?}");
+        // Every second one is a third of a step late, as in videos that had another rhythm before. Or only a few are.
+        for every in [2, 12] {
+            let late = |at: usize| at as f64 + if at % every == 1 { 0.33 } else { 0.0 };
+            let film = film(&filmed_at(&(0..120).map(late).collect::<Vec<_>>()));
+            assert_eq!(film.pictures.len(), 120);
+            assert_eq!(film.around, Some(120.0));
+            for (at, two) in film.times.windows(2).enumerate() {
+                let gap = late(at + 1) - late(at);
+                assert!((two[1] - two[0] - gap).abs() < 0.03, "{at}: {two:?}");
+            }
         }
         // There is nothing to find in a video that has even times.
         let even = super::tests::film(&filmed_at(&even(120)));
         assert_eq!(even.times, super::tests::even(120));
+    }
+
+    /// The first picture of a file is often saved in another quality than the last one, and then a lot seems to move that hardly
+    /// does.
+    #[test]
+    fn what_only_seems_to_move_tells_no_times() {
+        let late = |at: usize| at as f64 + if at % 2 == 1 { 0.33 } else { 0.0 };
+        let mut video = filmed_at(&(0..120).map(late).collect::<Vec<_>>());
+        for step in &mut video {
+            for (block, moved) in step.moved.iter_mut().enumerate() {
+                *moved = moved.map(|far| far * if block < 40 { 3.0 } else { 0.3 });
+            }
+        }
+        for moved in &mut video[0].moved[40..] {
+            moved[1] += 0.4;
+        }
+        let film = film(&video);
+        let gap = film.around.unwrap() + film.times[0] - film.times[119];
+        assert!((gap - 0.67).abs() < 0.05, "{gap}");
     }
 
     /// What goes far tells something else here than what most of it does: sparks that go to and fro all the time.
