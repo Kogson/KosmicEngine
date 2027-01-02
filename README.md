@@ -86,7 +86,7 @@ does all of it, and only what the video needs:
   "24 → 180 frames a second · Loop created".
 
 Nothing leaves your PC. It happens once, so playing the copy needs no AI, and a switch brings the original back at any time.
-The AI is not included, because it needs a graphics card with Vulkan and some patience: about 5 minutes for a video of 8
+The AI is not included, because it needs a graphics card with Vulkan and some patience: about 6 minutes for a video of 8
 seconds on a 1440p screen with 180 Hz, and half an hour for a minute, with an RTX 4070 SUPER and 8 processor cores. You can
 close the window meanwhile, and it rests while something is fullscreen. It needs 3 GB of free space.
 
