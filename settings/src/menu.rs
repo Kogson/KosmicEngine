@@ -12,9 +12,9 @@ use cosmic::{
     },
     widget,
 };
-use kosmicengine::{Fit, Graphics, Look, Making, Settings, Wallpaper, artist};
+use kosmicengine::{Fit, Graphics, Look, Making, Missing, Settings, Wallpaper, artist};
 
-use crate::{MINUTES, Message, Page, login_script, steam};
+use crate::{KINDS, MINUTES, Message, Page, login_script, steam};
 
 const MINUTE_NAMES: [&str; 7] = [
     "1 minute",
@@ -52,6 +52,11 @@ impl Page {
                 .push_maybe((self.problem.as_ref()).map(|text| widget::warning(text.as_str())))
                 .push(card(rows(vec![self.change(wide), self.login_screen()])))
                 .push(card(self.wallpapers(chosen)))
+                .push_maybe(
+                    (chosen.filter(|chosen| chosen.is_scene()))
+                        .and_then(|_| self.lacks())
+                        .map(card),
+                )
                 .push_maybe(chosen.and_then(|chosen| self.improve(chosen)).map(card))
                 .push_maybe(chosen.map(|chosen| card(look(chosen, wide))))
                 .push(card(graphics(self.settings.graphics, wide)))
@@ -82,31 +87,40 @@ impl Page {
             .push(widget::text::heading("From Steam"))
             .align_y(Alignment::Center)
             .spacing(space.space_xxs);
-        // In a narrow window the field gets a line of its own.
-        let head = widget::flex_row(vec![title.into(), field.into()])
+        let kinds = (self.has_both_kinds())
+            .then(|| widget::dropdown(&KINDS[..], Some(self.kind), Message::Kind));
+        let find = widget::row::with_capacity(2)
+            .push_maybe(kinds)
+            .push(field)
+            .align_y(Alignment::Center)
+            .spacing(space.space_xxs);
+        // In a narrow window these two get a line of their own.
+        let head = widget::flex_row(vec![title.into(), find.into()])
             .align_items(Alignment::Center)
             .justify_content(widget::JustifyContent::SPACE_BETWEEN)
             .width(Length::Fill);
-        let tiles: Vec<_> = self.named(search).map(|video| self.tile(video)).collect();
+        let tiles: Vec<_> = self.named(search).map(|item| self.tile(item)).collect();
         let tiles: Element<_> = if !tiles.is_empty() {
             widget::flex_row(tiles)
                 .row_spacing(space.space_s)
                 .column_spacing(space.space_xxs)
                 .width(Length::Fill)
                 .into()
-        } else if self.steam.videos.is_empty() {
-            widget::text::body("Steam has no videos for Wallpaper Engine on this PC yet").into()
+        } else if self.steam.items.is_empty() {
+            widget::text::body("Steam has no wallpapers for Wallpaper Engine on this PC yet").into()
         } else {
-            widget::text::body("No video has this name").into()
+            widget::text::body("None of them has this name").into()
         };
         let more =
             widget::button::text("Find more in the Steam Workshop").on_press(Message::Workshop);
         let end = widget::column::with_capacity(2)
-            .push_maybe(cant_be_shown(&self.steam).map(widget::text::caption))
+            .push_maybe(cant_be_shown(self.steam.webs).map(widget::text::caption))
             .push(more)
             .align_x(Alignment::Center)
             .width(Length::Fill);
-        let page = widget::column::with_capacity(2)
+        let scenes = self.steam.items.iter().any(|item| item.scene);
+        let page = widget::column::with_capacity(3)
+            .push_maybe(scenes.then(|| self.lacks()).flatten().map(card))
             .push(card(tiles))
             .push(end)
             .spacing(space.space_xxs);
@@ -121,8 +135,32 @@ impl Page {
             .into()
     }
 
-    fn tile(&self, video: &steam::Video) -> Element<'_, Message> {
-        let picture: Element<_> = match self.previews.get(&video.id) {
+    /// What no scene can be shown without, and how to get it
+    fn lacks(&self) -> Option<Element<'_, Message>> {
+        let missing = self.missing?;
+        let (about, button) = match missing {
+            Missing::Player if self.getting => (true, Some(("Getting it…", None))),
+            Missing::Player => (true, Some(("Get it", Some(Message::GetPlayer)))),
+            _ => (false, None),
+        };
+        let about = about.then(|| {
+            widget::text::caption("A free program by waywallen. 55 MB to download, 40 MB stay")
+        });
+        let label = widget::column::with_capacity(2)
+            .push(widget::text::body(missing.to_string()))
+            .push_maybe(about)
+            .width(Length::Fill);
+        let button =
+            button.map(|(does, press)| widget::button::standard(does).on_press_maybe(press));
+        let row = widget::row::with_capacity(2)
+            .push(label)
+            .push_maybe(button)
+            .align_y(Alignment::Center);
+        Some(row.into())
+    }
+
+    fn tile(&self, item: &steam::Item) -> Element<'_, Message> {
+        let picture: Element<_> = match self.previews.get(&item.id) {
             Some(Some(picture)) => widget::image(picture)
                 .border_radius([9.0; 4])
                 .width(TILE)
@@ -132,24 +170,27 @@ impl Page {
                 .center(TILE)
                 .into(),
         };
-        let name = widget::text::body(video.name.clone())
+        let name = widget::text::body(item.name.clone())
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
             .align_x(Alignment::Center)
             .width(TILE)
             .height(Length::Fixed(40.0)); // two lines
-        let (does, press) = if self.is_added(video) {
+        let kind = if item.scene { "Scene" } else { "Video" };
+        let (does, press) = if self.is_added(item) {
             ("Added", None)
-        } else if self.waits(video) {
+        } else if self.waits(item) {
             ("Adding…", None)
         } else {
-            ("Add", Some(Message::AddFromSteam(video.clone())))
+            let add = || Message::AddFromSteam(item.clone());
+            ("Add", self.can_add(item).then(add))
         };
-        widget::column::with_capacity(3)
+        widget::column::with_capacity(4)
             .push(picture)
             .push(name)
+            .push(widget::text::caption(kind))
             .push(
                 widget::button::standard(does)
-                    .name(format!("{does} {}", video.name))
+                    .name(format!("{does} {}", item.name))
                     .on_press_maybe(press),
             )
             .align_x(Alignment::Center)
@@ -245,7 +286,7 @@ impl Page {
             return self.question();
         }
         let copies = !chosen.copies().is_empty();
-        if !chosen.moving || !copies && !artist().exists() {
+        if !chosen.moving || chosen.is_scene() || !copies && !artist().exists() {
             return None;
         }
         let making = self.settings.making.as_ref();
@@ -371,17 +412,12 @@ impl Page {
     }
 }
 
-fn cant_be_shown(found: &steam::Found) -> Option<String> {
-    let count = |count, what| match count {
+fn cant_be_shown(webs: usize) -> Option<String> {
+    match webs {
         0 => None,
-        1 => Some(format!("1 {what}")),
-        _ => Some(format!("{count} {what}s")),
-    };
-    let scenes = count(found.scenes, "scene");
-    let both: Vec<_> = (scenes.into_iter())
-        .chain(count(found.webs, "web wallpaper"))
-        .collect();
-    (!both.is_empty()).then(|| format!("{} can't be shown yet", both.join(" and ")))
+        1 => Some("1 web wallpaper can't be shown".into()),
+        _ => Some(format!("{webs} web wallpapers can't be shown")),
+    }
 }
 
 /// The options of one wallpaper
@@ -409,8 +445,8 @@ fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
     if wallpaper.moving {
         picture.push(slide("Speed", Look::SPEED, look.speed, |l, v| l.speed = v));
     }
-    // What goes around has nothing to fade.
-    if wallpaper.moving && !wallpaper.is_around() {
+    // What goes around has nothing to fade, and a scene never starts again.
+    if wallpaper.moving && !wallpaper.is_around() && !wallpaper.is_scene() {
         picture.push(hint(
             slider(
                 "Loop fade",
@@ -505,7 +541,7 @@ fn graphics(graphics: Graphics, wide: bool) -> Element<'static, Message> {
                 limit,
                 set(graphics, |g, fps: f32| g.fps = fps.round() as u32),
             ),
-            "How many pictures a video may show in a second",
+            "How many pictures a wallpaper may show in a second",
         ),
         hint(
             slider(
@@ -740,21 +776,9 @@ mod tests {
 
     #[test]
     fn says_what_cant_be_shown() {
-        let text = |scenes, webs| {
-            let videos = Vec::new();
-            cant_be_shown(&steam::Found {
-                videos,
-                scenes,
-                webs,
-            })
-        };
-        assert_eq!(text(0, 0), None);
-        assert_eq!(text(1, 0).unwrap(), "1 scene can't be shown yet");
-        assert_eq!(
-            text(16, 1).unwrap(),
-            "16 scenes and 1 web wallpaper can't be shown yet"
-        );
-        assert_eq!(text(0, 2).unwrap(), "2 web wallpapers can't be shown yet");
+        assert_eq!(cant_be_shown(0), None);
+        assert_eq!(cant_be_shown(1).unwrap(), "1 web wallpaper can't be shown");
+        assert_eq!(cant_be_shown(2).unwrap(), "2 web wallpapers can't be shown");
     }
 
     #[test]

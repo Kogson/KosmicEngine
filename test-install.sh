@@ -79,7 +79,7 @@ player() { (cd / && timeout 20 "$app/scene-player.sh") >"$HOME/out" 2>&1 && echo
 drawer() { (cd "$app" && ls -d scenes* 2>/dev/null; cat scenes/owe-scene 2>/dev/null; ls scenes/lib 2>/dev/null | wc -l) | tr '\n' ' '; }
 internet() { tool curl "echo \"\$*\" >>\"\$HOME/log\"; while [ \"\$1\" != -o ]; do shift; done; $1"; } # internet WHAT HAPPENS, \$2 is the file
 internet 'printf "$HOME" | gzip -n | tail -c +11 | head -c -8 >"$2"' # like a part of a .zip
-tool sha256sum 'read -r sum file; [ ${#sum} = 64 ] && [ -s "$file" ] && [ ! -e "$HOME/wrong" ]'
+tool sha256sum 'read -r sum file; [ ${#sum} = 64 ] && [ -s "$file" ] && [ ! -e "$HOME/wrong" ] && ! grep -qx old "$file"'
 tool bwrap 'while [ "$1" != --bind ]; do shift; done; mkdir -p "$2/squashfs-root/usr/lib"; cd "$2/squashfs-root/usr/lib"; touch libunneeded.so.1; for name in $(grep -o "[a-z0-9_+-]*\.so[.0-9]*" '"$repo"'/scene-player.sh); do touch "lib$name"; done'
 new_home; install
 is "nobody gets the player unasked" "$(grep -c curl "$HOME/log")$(drawer)" "00 "
@@ -94,10 +94,15 @@ internet 'kill -TERM $PPID; sleep 1; echo something >"$2"'
 is "interrupted" "$(player)$(drawer)" "scenes old 20 "
 mkdir -p "$app/scenes.new/scenes/lib"; touch "$app/scenes.new/scenes/lib/half.so"; internet 'printf "$HOME" | gzip -n | tail -c +11 | head -c -8 >"$2"'
 is "a newer one takes its place" "$(player)$(drawer)" "finescenes ${HOME}20 "
-mv "$work/tools/bwrap" "$work"; tool bwrap 'echo "bwrap: No permissions to create new namespace" >&2; exit 1'
-is "no lock" "$(player)$(drawer)" "The lock for scenes does not work here: No permissions to create new namespacescenes ${HOME}20 "
+# Who closes the window meanwhile can ask again.
+internet 'sleep .3; printf "$HOME" | gzip -n | tail -c +11 | head -c -8 >"$2"'; rm -r "$app/scenes" "$HOME/log"
+"$app/scene-player.sh" 2>"$HOME/first" & sleep .1
+is "asked twice, it comes once" "$(player)$(drawer)$(grep -c waywallen "$HOME/log")" "finescenes ${HOME}20 2"
+wait "$!" || { echo "the first one: $(cat "$HOME/first")"; exit 1; }
+echo old >"$app/scenes/owe-scene"; mv "$work/tools/bwrap" "$work"; tool bwrap 'echo "bwrap: No permissions to create new namespace" >&2; exit 1'
+is "no lock" "$(player)$(drawer)" "The lock for scenes does not work here: No permissions to create new namespacescenes old 20 "
 tool uname 'echo riscv64'
-is "another processor" "$(player)$(drawer)" "There is no scene player for this kind of processor.scenes ${HOME}20 "
+is "another processor" "$(player)$(drawer)" "There is no scene player for this kind of processor.scenes old 20 "
 rm "$work/tools/uname" "$work/tools/curl" "$work/tools/sha256sum" "$work/tools/bwrap"
 mkdir "$app/scenes.new"; remove
 is "removing takes it along" "$(left)$(ls "$share/kosmicengine" 2>/dev/null)" ""

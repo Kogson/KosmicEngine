@@ -645,6 +645,9 @@ impl Log {
             if more && !self.read() {
                 return Err(self.ended());
             }
+            if let Some(why) = refusal(&String::from_utf8_lossy(&self.end)) {
+                bail!("The scene's player can't load it: {why}");
+            }
         }
     }
 
@@ -676,8 +679,19 @@ fn reason(log: &str) -> Option<String> {
     let error = (lines.clone()).find_map(|line| Some(line.split_once("ERROR]")?.1));
     // Or someone else wrote it, like the lock.
     let why = error.or_else(|| lines.next().filter(|line| !line.starts_with('[')))?;
-    let letters = why.trim().chars().filter(|letter| !letter.is_control());
-    Some(letters.take(200).collect())
+    Some(readable(why))
+}
+
+/// Why it can't load the scene. It runs on without one.
+fn refusal(log: &str) -> Option<String> {
+    let (_, why) = log.split_once("ERROR] scene load failed: ")?;
+    let (why, _) = why.split_once('\n')?; // else the rest is still to come
+    Some(readable(why))
+}
+
+fn readable(text: &str) -> String {
+    let letters = text.trim().chars().filter(|letter| !letter.is_control());
+    letters.take(200).collect()
 }
 
 /// Waits for news, or until this time is over.
@@ -771,6 +785,11 @@ impl Timeline {
 /// Nothing else is there for a scene and its player: no internet, no files of the user, no sound and no desktop.
 /// `player` is the folder with the program and its libraries.
 fn lock(player: &Path, assets: &Path, scene: &Path, socket: &Path) -> Command {
+    let project = scene.with_file_name("project.json");
+    // The player looks in the package for a file that is called like the package. Gifs have another one.
+    let about = steam::json(&project).unwrap_or_default();
+    let name = (about["file"].as_str()).and_then(|file| Path::new(file).file_stem()?.to_str());
+    let package = format!("/scene/{}.pkg", name.unwrap_or("scene"));
     let mut lock = Command::new("bwrap");
     lock.args([
         "--unshare-all",
@@ -804,8 +823,8 @@ fn lock(player: &Path, assets: &Path, scene: &Path, socket: &Path) -> Command {
     for (from, to) in [
         (player, "/player"),
         (assets, "/assets"),
-        (scene, "/scene/scene.pkg"),
-        (&scene.with_file_name("project.json"), "/scene/project.json"),
+        (scene, package.as_str()),
+        (&project, "/scene/project.json"),
         (socket, "/talk"),
     ] {
         lock.arg("--ro-bind").arg(from).arg(to);
@@ -819,7 +838,7 @@ fn lock(player: &Path, assets: &Path, scene: &Path, socket: &Path) -> Command {
         lock.args(["--setenv", name, value]);
     }
     lock.args(["/player/owe-scene", "--ipc", "/talk"]);
-    lock.args(["--path", "/scene/scene.pkg", "--assets", "/assets"]);
+    lock.args(["--path", &package, "--assets", "/assets"]);
     lock
 }
 
@@ -916,6 +935,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The player looks in the package for what is called like the package.
+    #[test]
+    fn a_gif_keeps_its_name_in_the_lock() {
+        let folder =
+            std::env::temp_dir().join(format!("kosmicengine-package-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        for (file, name) in [
+            (r#""gifscene.json""#, "gifscene"),
+            (r#""scene.json""#, "scene"),
+            (r#""../../etc/..""#, "scene"),
+            (r#""a/b.json""#, "b"),
+            (r#""""#, "scene"),
+            ("7", "scene"),
+        ] {
+            fs::write(
+                folder.join("project.json"),
+                format!(r#"{{"file": {file}}}"#),
+            )
+            .unwrap();
+            let lock = lock(
+                Path::new("/p"),
+                Path::new("/a"),
+                &folder.join("wallpaper.pkg"),
+                Path::new("/s"),
+            );
+            let words = lock.get_args().filter_map(|word| word.to_str());
+            let named = words.filter(|word| word.ends_with(".pkg") && word.starts_with("/scene/"));
+            let name = format!("/scene/{name}.pkg");
+            assert_eq!(named.collect::<Vec<_>>(), [&name, &name], "{file}");
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// Looks at a scene that was so bright, twice a second, until it is known.
@@ -1052,14 +1104,10 @@ mod tests {
         );
     }
 
-    /// Whoever shows the scene hears that.
-    #[test]
-    fn a_player_that_ends_says_why() {
+    /// What those who show the scene hear if the player does this
+    fn trouble(name: &str, script: &str) -> Option<String> {
         gst::init().unwrap();
-        let script = "#!/bin/sh\necho '[now ERROR] no such scene' >&2\n";
-        let Some(place) = Place::new("ends", script) else {
-            return;
-        };
+        let place = Place::new(name, &format!("#!/bin/sh\n{script}\n"))?;
         let [player, assets, file] = place.all();
         let scene = Scene::start(&player, &assets, &file, wish(&[])).unwrap();
         let (pipeline, film) = (gst::Pipeline::new(), scene.feed());
@@ -1072,13 +1120,28 @@ mod tests {
         let bus = pipeline.bus().unwrap();
         let news = bus.timed_pop_filtered(time, &[gst::MessageType::Error]);
         pipeline.set_state(gst::State::Null).unwrap();
+        assert!(scene.running().is_none());
         let news = news.expect("nobody heard of it");
         let gst::MessageView::Error(err) = news.view() else {
             unreachable!();
         };
-        let why = "The scene's player ended: no such scene";
-        assert_eq!(err.error().to_string(), why);
-        assert!(scene.running().is_none());
+        Some(err.error().to_string())
+    }
+
+    #[test]
+    fn a_player_that_ends_says_why() {
+        if let Some(why) = trouble("ends", "echo '[now ERROR] no such scene' >&2") {
+            assert_eq!(why, "The scene's player ended: no such scene");
+        }
+    }
+
+    /// It runs on, without a picture.
+    #[test]
+    fn a_broken_scene_is_told_at_once() {
+        let script = "printf '[now ERROR] scene load fai' >&2; sleep .2; echo 'led: no such scene' >&2; exec sleep 60";
+        if let Some(why) = trouble("broken", script) {
+            assert_eq!(why, "The scene's player can't load it: no such scene");
+        }
     }
 
     fn wish(options: &[(&str, &str)]) -> Wish {

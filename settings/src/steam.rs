@@ -13,25 +13,26 @@ use kosmicengine::steam;
 
 /// In each of Steam's libraries. Every wallpaper has a folder in there, with its number as the name.
 const WALLPAPERS: &str = "steamapps/workshop/content/431960";
-/// Opens the Workshop in Steam. Only the videos, because the others can't be shown.
-pub const WORKSHOP: &str = "steam://openurl/https://steamcommunity.com/workshop/browse/?appid=431960&requiredtags%5B%5D=Video";
+/// Opens the Workshop in Steam, without the kinds that can't be shown. Who asks for two kinds there gets none.
+pub const WORKSHOP: &str = "steam://openurl/https://steamcommunity.com/workshop/browse/?appid=431960&requiredtags%5B%5D=Wallpaper&excludedtags%5B%5D=Web&excludedtags%5B%5D=Application";
 /// The width and height of a preview. Wallpaper Engine makes them square.
 const PREVIEW: u32 = 192;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Video {
+pub struct Item {
     /// Its number in the Workshop
     pub id: String,
     pub name: String,
     pub file: PathBuf,
     pub preview: Option<PathBuf>,
+    /// Drawn live, or a video
+    pub scene: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Found {
-    pub videos: Vec<Video>,
-    /// How many there are of those that can't be shown
-    pub scenes: usize,
+    pub items: Vec<Item>,
+    /// How many there are of these, which can't be shown
     pub webs: usize,
 }
 
@@ -53,39 +54,47 @@ pub fn find(home: &Path) -> Found {
             seen.insert(id);
         }
     }
-    (found.videos).sort_by_cached_key(|video| (video.name.to_lowercase(), video.id.clone()));
+    (found.items).sort_by_cached_key(|item| (item.name.to_lowercase(), item.id.clone()));
     found
 }
 
 /// `None` if it is nothing we know. Strangers wrote what is in there.
 fn read(folder: &Path, id: &str, found: &mut Found) -> Option<()> {
     let about = steam::json(&folder.join("project.json"))?;
-    match about["type"].as_str()?.to_ascii_lowercase().as_str() {
-        "scene" => found.scenes += 1,
-        "web" => found.webs += 1,
-        "video" => {
-            let folder = folder.canonicalize().ok()?;
-            // Only a file in its own folder, also after following links
-            let file = |key: &str| {
-                let file = folder.join(about[key].as_str()?).canonicalize().ok()?;
-                (file.starts_with(&folder) && file.is_file()).then_some(file)
-            };
-            let title = about["title"].as_str().unwrap_or_default();
-            let title: String = title.chars().take(128).collect();
-            let words: Vec<_> = title.split_whitespace().collect();
-            found.videos.push(Video {
-                id: id.into(),
-                name: if words.is_empty() {
-                    id.into()
-                } else {
-                    words.join(" ")
-                },
-                file: file("file")?,
-                preview: file("preview"),
-            });
+    let scene = match about["type"].as_str()?.to_ascii_lowercase().as_str() {
+        "scene" => true,
+        "video" => false,
+        "web" => {
+            found.webs += 1;
+            return Some(());
         }
         _ => return None,
+    };
+    let folder = folder.canonicalize().ok()?;
+    // Only a file in its own folder, also after following links
+    let own = |name: &Path| {
+        let file = folder.join(name).canonicalize().ok()?;
+        (file.starts_with(&folder) && file.is_file()).then_some(file)
+    };
+    let mut file = PathBuf::from(about["file"].as_str()?);
+    if scene {
+        file.set_extension("pkg"); // it names what is in its package
+        own("project.json".as_ref())?; // which comes along
     }
+    let title = about["title"].as_str().unwrap_or_default();
+    let title: String = title.chars().take(128).collect();
+    let words: Vec<_> = title.split_whitespace().collect();
+    found.items.push(Item {
+        id: id.into(),
+        name: if words.is_empty() {
+            id.into()
+        } else {
+            words.join(" ")
+        },
+        file: own(&file)?,
+        preview: (about["preview"].as_str()).and_then(|name| own(name.as_ref())),
+        scene,
+    });
     Some(())
 }
 
@@ -126,8 +135,8 @@ mod tests {
         }
 
         fn names(&self) -> Vec<String> {
-            let videos = find(&self.0).videos.into_iter();
-            videos.map(|video| video.name).collect()
+            let items = find(&self.0).items.into_iter();
+            items.map(|item| item.name).collect()
         }
     }
 
@@ -157,14 +166,31 @@ mod tests {
         fs::write(folder.join("p.gif"), "").unwrap();
         let folder = folder.canonicalize().unwrap();
         assert_eq!(
-            find(&home.0).videos,
-            [Video {
+            find(&home.0).items,
+            [Item {
                 id: "123".into(),
                 name: "Ocean".into(),
                 file: folder.join("a.mp4"),
                 preview: Some(folder.join("p.gif")),
+                scene: false,
             }]
         );
+    }
+
+    #[test]
+    fn finds_a_scene_in_its_package() {
+        let home = Home::new("scenes");
+        for (number, file) in [("1", "scene"), ("2", "gifscene")] {
+            let json =
+                format!(r#"{{"type": "Scene", "title": "{number}", "file": "{file}.json"}}"#);
+            let folder = home.wallpaper(STEAM, number, &json);
+            assert_eq!(home.names().len(), number.parse::<usize>().unwrap() - 1); // nothing to show
+            fs::write(folder.join(file).with_extension("pkg"), "").unwrap();
+        }
+        let items = find(&home.0).items;
+        assert!(items.iter().all(|item| item.scene));
+        let files = items.iter().map(|item| item.file.file_name().unwrap());
+        assert_eq!(files.collect::<Vec<_>>(), ["scene.pkg", "gifscene.pkg"]);
     }
 
     #[test]
@@ -214,7 +240,7 @@ mod tests {
     #[test]
     fn counts_what_cant_be_shown_and_skips_what_cant_be_read() {
         let home = Home::new("kinds");
-        home.wallpaper(STEAM, "1", r#"{"type": "Scene", "file": "scene.json"}"#);
+        home.wallpaper(STEAM, "1", r#"{"type": "Scene", "file": "scene.json"}"#); // without one
         home.wallpaper(STEAM, "2", r#"{"type": "scene"}"#);
         home.wallpaper(STEAM, "3", r#"{"type": "WEB"}"#);
         home.wallpaper(STEAM, "4", &video("sky").replace("video", "Video"));
@@ -224,7 +250,7 @@ mod tests {
         home.wallpaper(STEAM, "not a number", &video("other"));
         fs::write(home.0.join(STEAM).join(WALLPAPERS).join("8"), "").unwrap();
         let found = find(&home.0);
-        assert_eq!((found.videos.len(), found.scenes, found.webs), (1, 2, 1));
+        assert_eq!((found.items.len(), found.webs), (1, 1));
     }
 
     #[test]
@@ -266,8 +292,20 @@ mod tests {
                 r#"{{"type": "video", "title": "good", "file": "a.mp4", "preview": "{file}"}}"#
             );
             home.wallpaper(STEAM, "1", &json);
-            let videos = find(&home.0).videos;
-            assert_eq!((videos.len(), &videos[0].preview), (1, &None), "{file}");
+            let items = find(&home.0).items;
+            assert_eq!((items.len(), &items[0].preview), (1, &None), "{file}");
+        }
+        // The same goes for both files of a scene.
+        for (bad, good) in [("scene.pkg", "project.json"), ("project.json", "scene.pkg")] {
+            let json = r#"{"type": "scene", "title": "scene", "file": "scene.json"}"#;
+            let folder = home.wallpaper(STEAM, "3", json);
+            fs::write(folder.join("scene.pkg"), "").unwrap();
+            assert_eq!(home.names(), ["good", "scene"], "{good}");
+            fs::write(&secret, json).unwrap();
+            fs::remove_file(folder.join(bad)).unwrap();
+            symlink(&secret, folder.join(bad)).unwrap();
+            assert_eq!(home.names(), ["good"], "{bad}");
+            fs::remove_dir_all(folder).unwrap();
         }
     }
 

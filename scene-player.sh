@@ -35,6 +35,11 @@ get() { # FILE ADDRESS, and more for curl
 }
 is() { echo "$1  $2" | sha256sum -c --status; }
 
+# Who closes the window meanwhile and asks again waits for the first one.
+mkdir -p "${to%/*}"
+exec 9<"${to%/*}"
+flock 9
+if is "$player" "$to/owe-scene" 2>/dev/null; then exit; fi
 rm -rf "$new"
 trap 'rm -rf "$new"' EXIT
 trap 'exit 1' HUP INT TERM

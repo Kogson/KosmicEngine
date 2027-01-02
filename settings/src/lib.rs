@@ -25,11 +25,13 @@ use cosmic::{
     iced::Subscription,
     widget::image::Handle,
 };
-use kosmicengine::{CONFIG, Graphics, Look, Making, Settings, Wallpaper, login, workshop};
+use kosmicengine::{CONFIG, Graphics, Look, Making, Missing, Settings, Wallpaper, login, workshop};
 
 pub const APP_ID: &str = CONFIG;
 
 const MINUTES: [u32; 7] = [1, 5, 15, 30, 60, 120, 240];
+/// What the page with the wallpapers from Steam can show
+const KINDS: [&str; 3] = ["All", "Videos", "Scenes"];
 /// What the window for picking files shows
 const ENDINGS: [&str; 11] = [
     "mp4", "webm", "mkv", "mov", "m4v", "avi", "gif", "png", "jpg", "jpeg", "webp",
@@ -46,7 +48,7 @@ struct Places<'a> {
 #[derive(Debug, Clone)]
 pub enum New {
     File(PathBuf),
-    Steam(steam::Video),
+    Steam(steam::Item),
 }
 
 /// Before the number of a wallpaper from Steam, in the name of its folder
@@ -95,6 +97,11 @@ fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpap
     if !shared || fs::hard_link(file, &copy).is_err() {
         fs::copy(file, &copy).map_err(text)?;
     }
+    let scene = kosmicengine::is_scene(&copy);
+    if scene {
+        let options = "project.json";
+        fs::copy(file.with_file_name(options), folder.join(options)).map_err(text)?;
+    }
     if ending == "gif" {
         let video = copy.with_extension("webm");
         ask(
@@ -110,12 +117,16 @@ fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpap
         places.program,
         &["--picture".as_ref(), copy.as_os_str(), picture.as_os_str()],
     )?;
-    let moving = answer.trim() == "moving";
+    // And for a scene, how many seconds it opens
+    let mut answer = answer.split_whitespace();
+    let moving = answer.next() == Some("moving");
+    let intro = answer.next().and_then(|seconds| seconds.parse().ok());
     let mut look = Look::default();
     // Without an answer, it gets the fade like most videos.
-    if moving
-        && ask(places.program, &["--seamless".as_ref(), copy.as_os_str()])
-            .is_ok_and(|answer| answer.trim() == "true")
+    if scene
+        || moving
+            && ask(places.program, &["--seamless".as_ref(), copy.as_os_str()])
+                .is_ok_and(|answer| answer.trim() == "true")
     {
         look.loop_fade = 0.0;
     }
@@ -129,6 +140,7 @@ fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpap
         file: copy.to_str().ok_or("Its folder has a strange name")?.into(),
         moving,
         look,
+        intro: intro.unwrap_or_default(),
         ..Wallpaper::default()
     })
 }
@@ -245,8 +257,14 @@ fn here<T>(work: impl FnOnce(&Places) -> Result<T, String>) -> Result<T, String>
 
 async fn look_into_steam() -> Message {
     let find = || steam::find(&std::env::home_dir().unwrap_or_default());
-    let found = tokio::task::spawn_blocking(find).await;
-    Message::Found(found.unwrap_or_default())
+    let look = move || (find(), kosmicengine::missing());
+    let (found, missing) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    Message::Found(found, missing)
+}
+
+/// Gets the program that draws scenes.
+fn get_player(places: &Places) -> Result<(), String> {
+    ask(&places.program.with_file_name("scene-player.sh"), &[]).map(drop)
 }
 
 async fn pick() -> Message {
@@ -316,10 +334,16 @@ pub enum Message {
     Picked(Vec<PathBuf>),
     /// Opens the page with the wallpapers from Steam, looks for a name there, or goes back.
     Steam(Option<String>),
-    Found(steam::Found),
+    /// What Steam has, and what scenes can't be shown without
+    Found(steam::Found, Option<Missing>),
+    /// Which of these are on that page, see `KINDS`.
+    Kind(usize),
+    /// Gets the program that draws scenes.
+    GetPlayer,
+    GotPlayer(Result<(), String>),
     /// The picture of one from Steam, if it has any
     Preview(String, Option<Handle>),
-    AddFromSteam(steam::Video),
+    AddFromSteam(steam::Item),
     /// Opens the Workshop in Steam.
     Workshop,
     Added(Result<Wallpaper, String>),
@@ -365,6 +389,12 @@ pub struct Page {
     adding: VecDeque<New>,
     /// What Steam has
     steam: steam::Found,
+    /// What scenes can't be shown without
+    missing: Option<Missing>,
+    /// The program that draws scenes is on its way.
+    getting: bool,
+    /// See `KINDS`.
+    kind: usize,
     /// What to look for on the page with the wallpapers from Steam, while that is open
     search: Option<String>,
     /// The pictures on that page, by their numbers. `None` while one is made, or if there is none.
@@ -407,6 +437,9 @@ impl Page {
             settings,
             adding: VecDeque::new(),
             steam: steam::Found::default(),
+            missing: None,
+            getting: false,
+            kind: 0,
             search: None,
             previews: HashMap::new(),
             changed: Vec::new(),
@@ -574,30 +607,47 @@ impl Page {
         self.add_next()
     }
 
-    fn is_added(&self, video: &steam::Video) -> bool {
+    fn is_added(&self, item: &steam::Item) -> bool {
         self.settings.list.iter().any(|wallpaper| {
             let number = wallpaper.id.strip_prefix(FROM_STEAM);
-            number.is_some_and(|number| number.split('-').next() == Some(&video.id))
+            number.is_some_and(|number| number.split('-').next() == Some(&item.id))
         })
     }
 
-    fn waits(&self, video: &steam::Video) -> bool {
+    fn waits(&self, item: &steam::Item) -> bool {
         let mut waiting = self.adding.iter();
-        waiting.any(|new| matches!(new, New::Steam(other) if other.id == video.id))
+        waiting.any(|new| matches!(new, New::Steam(other) if other.id == item.id))
     }
 
-    /// The ones from Steam with this in their names
-    fn named(&self, search: &str) -> impl Iterator<Item = &steam::Video> {
+    /// Without what it needs, a scene can't even be looked at.
+    fn can_add(&self, item: &steam::Item) -> bool {
+        !item.scene || self.missing.is_none()
+    }
+
+    /// Otherwise there is nothing to choose.
+    fn has_both_kinds(&self) -> bool {
+        let scenes = self.steam.items.iter().filter(|item| item.scene).count();
+        0 < scenes && scenes < self.steam.items.len()
+    }
+
+    /// The ones from Steam of the chosen kind with this in their names
+    fn named(&self, search: &str) -> impl Iterator<Item = &steam::Item> {
         let search = search.trim().to_lowercase();
-        let videos = self.steam.videos.iter();
-        videos.filter(move |video| video.name.to_lowercase().contains(&search))
+        let scenes = match KINDS[self.kind] {
+            "Videos" if self.has_both_kinds() => Some(false),
+            "Scenes" if self.has_both_kinds() => Some(true),
+            _ => None,
+        };
+        let items = self.steam.items.iter();
+        let items = items.filter(move |item| scenes.is_none_or(|scenes| item.scene == scenes));
+        items.filter(move |item| item.name.to_lowercase().contains(&search))
     }
 
     /// Makes the next picture for the page with the wallpapers from Steam.
     fn next_preview(&mut self) -> Task<Message> {
-        let next = self.steam.videos.iter().find_map(|video| {
-            let file = video.preview.clone()?;
-            (!self.previews.contains_key(&video.id)).then(|| (video.id.clone(), file))
+        let next = self.steam.items.iter().find_map(|item| {
+            let file = item.preview.clone()?;
+            (!self.previews.contains_key(&item.id)).then(|| (item.id.clone(), file))
         });
         let Some((id, file)) = next else {
             return Task::none();
@@ -774,8 +824,24 @@ impl Page {
                     return cosmic::task::future(look_into_steam());
                 }
             }
-            Message::Found(found) => {
+            Message::Kind(kind) => self.kind = kind,
+            Message::GetPlayer => {
+                self.problem = None;
+                self.getting = true;
+                return beside(get_player, Message::GotPlayer);
+            }
+            Message::GotPlayer(done) => {
+                self.getting = false;
+                self.problem = done.err();
+                if self.problem.is_none() {
+                    // After any change of the settings the service looks if it can show a scene now.
+                    self.save("current", self.settings.current.clone());
+                }
+                return cosmic::task::future(look_into_steam());
+            }
+            Message::Found(found, missing) => {
                 self.steam = found;
+                self.missing = missing;
                 if self.search.is_some() {
                     return self.next_preview();
                 }
@@ -784,10 +850,10 @@ impl Page {
                 self.previews.insert(id, picture);
                 return self.next_preview();
             }
-            Message::AddFromSteam(video) => {
-                if !self.is_added(&video) && !self.waits(&video) {
+            Message::AddFromSteam(item) => {
+                if !self.is_added(&item) && !self.waits(&item) {
                     self.problem = None;
-                    return self.add_all([New::Steam(video)]);
+                    return self.add_all([New::Steam(item)]);
                 }
             }
             Message::Workshop => match Command::new("xdg-open").arg(steam::WORKSHOP).spawn() {
@@ -1390,13 +1456,133 @@ mod tests {
         assert_eq!(fade("old-service", "exit 1"), Look::default().loop_fade);
     }
 
-    fn steam(number: &str, name: &str, file: &Path) -> steam::Video {
-        steam::Video {
+    fn steam(number: &str, name: &str, file: &Path) -> steam::Item {
+        steam::Item {
             id: number.into(),
             name: name.into(),
             file: file.into(),
             preview: None,
+            scene: kosmicengine::is_scene(file),
         }
+    }
+
+    /// A scene as Steam has it
+    fn scene(test: &Test) -> New {
+        let folder = test.0.join("steam");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("gifscene.pkg"), "a scene").unwrap();
+        fs::write(folder.join("project.json"), "its options").unwrap();
+        New::Steam(steam("7", "Snow", &folder.join("gifscene.pkg")))
+    }
+
+    #[test]
+    fn a_scene_comes_with_its_options_and_how_long_it_opens() {
+        let test = Test::new(
+            "scene",
+            r#"[ "$1" = --picture ] && [ -e "$(dirname "$2")/project.json" ] || echo no >"$(dirname "$0")/asked"
+            cp "$(dirname "$0")/red.jpg" "$3" && echo moving 10.7"#,
+        );
+        let wallpaper = test.add_new(&scene(&test)).unwrap();
+        assert_eq!((&*wallpaper.id, &*wallpaper.name), ("steam-7", "Snow"));
+        assert!(wallpaper.is_scene() && wallpaper.moving);
+        assert_eq!((wallpaper.intro, wallpaper.look.loop_fade), (10.7, 0.0));
+        let file = Path::new(&wallpaper.file);
+        assert_eq!(fs::read_to_string(file).unwrap(), "a scene");
+        let options = fs::read_to_string(file.with_file_name("project.json"));
+        assert_eq!(options.unwrap(), "its options");
+        assert!(wallpaper.picture().ends_with("picture.jpg") && wallpaper.picture().exists());
+        assert!(!test.0.join("asked").exists()); // it has no end that could go into its start
+    }
+
+    #[test]
+    fn a_scene_that_does_not_start_is_not_added() {
+        let test = Test::new(
+            "scene-broken",
+            "echo 'Error: It does not start' >&2; exit 1",
+        );
+        let problem = test.add_new(&scene(&test)).unwrap_err();
+        assert_eq!(problem, "“Snow” can't be used: It does not start");
+        assert_eq!(test.wallpapers(), 0);
+    }
+
+    #[test]
+    fn scenes_wait_for_their_player() {
+        let mut page = page(&[]);
+        let (video, scene) = (
+            steam("1", "sea", Path::new("a.mp4")),
+            steam("2", "sky", Path::new("a.pkg")),
+        );
+        let found = steam::Found {
+            items: vec![video.clone(), scene.clone()],
+            webs: 0,
+        };
+        page.act(Message::Found(found.clone(), Some(Missing::Player)));
+        assert!(page.can_add(&video) && !page.can_add(&scene));
+        page.act(Message::GetPlayer);
+        assert!(page.getting);
+        page.act(Message::GotPlayer(Err("No internet".into())));
+        assert!(!page.getting && page.problem.as_deref() == Some("No internet"));
+        assert!(!page.can_add(&scene));
+        page.act(Message::GetPlayer);
+        assert_eq!(page.problem, None);
+        page.act(Message::GotPlayer(Ok(())));
+        page.act(Message::Found(found, None));
+        assert!(!page.getting && page.can_add(&scene));
+    }
+
+    /// It looks again after every change of the settings.
+    #[test]
+    fn the_service_hears_that_the_player_is_there() {
+        let test = Test::new("heard", "");
+        let mut page = window(&test.0);
+        let current = test.0.join(format!("cosmic/{CONFIG}/v1/current"));
+        page.act(Message::GotPlayer(Err("No internet".into())));
+        assert!(!current.exists());
+        page.act(Message::GotPlayer(Ok(())));
+        assert!(current.exists());
+    }
+
+    #[test]
+    fn a_script_gets_the_player() {
+        let test = Test::new("player", "");
+        let get = |script: &str| {
+            let file = test.0.join("scene-player.sh");
+            fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            let (folder, program) = (&test.0.join("wallpapers"), &test.0.join("program"));
+            get_player(&Places { folder, program })
+        };
+        assert_eq!(get("exit 0"), Ok(()));
+        let problem = "echo 'The download is not the right one.' >&2; exit 1";
+        assert_eq!(
+            get(problem).unwrap_err(),
+            "The download is not the right one."
+        );
+    }
+
+    #[test]
+    fn videos_and_scenes_can_be_told_apart() {
+        let mut page = page(&[]);
+        let (video, scene) = (
+            steam("1", "sea", Path::new("a.mp4")),
+            steam("2", "sky", Path::new("a.pkg")),
+        );
+        let names = |page: &Page| {
+            page.named("s")
+                .map(|item| item.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let found = |items: Vec<steam::Item>| Message::Found(steam::Found { items, webs: 0 }, None);
+        page.act(found(vec![video.clone(), scene]));
+        assert!(page.has_both_kinds());
+        for (kind, all) in [(0, vec!["sea", "sky"]), (1, vec!["sea"]), (2, vec!["sky"])] {
+            page.act(Message::Kind(kind));
+            assert_eq!(names(&page), all, "{}", KINDS[kind]);
+        }
+        // With only one kind there is nothing to choose, and nothing hidden.
+        page.act(found(vec![video]));
+        assert!(!page.has_both_kinds());
+        assert_eq!(names(&page), ["sea"]);
     }
 
     #[test]
@@ -1489,10 +1675,11 @@ mod tests {
     fn the_page_for_steam_opens_and_finds_by_name() {
         let mut page = page(&[]);
         let videos = ["Ocean", "星空 at Night", "Night City"];
-        page.act(Message::Found(steam::Found {
-            videos: videos.map(|name| steam(name, name, Path::new(""))).into(),
+        let found = steam::Found {
+            items: videos.map(|name| steam(name, name, Path::new(""))).into(),
             ..Default::default()
-        }));
+        };
+        page.act(Message::Found(found, None));
         assert_eq!(page.search, None);
         page.act(Message::Steam(Some(String::new())));
         assert_eq!(page.search.as_deref(), Some(""));
@@ -1515,14 +1702,14 @@ mod tests {
         videos[0].preview = Some("1.gif".into());
         videos[2].preview = Some("3.gif".into());
         let found = steam::Found {
-            videos: videos.into(),
+            items: videos.into(),
             ..Default::default()
         };
         // Only the page needs them.
-        page.act(Message::Found(found.clone()));
+        page.act(Message::Found(found.clone(), None));
         assert!(page.previews.is_empty());
         page.act(Message::Steam(Some(String::new())));
-        page.act(Message::Found(found.clone()));
+        page.act(Message::Found(found.clone(), None));
         let made = |page: &Page| {
             let mut made: Vec<_> = page.previews.keys().cloned().collect();
             made.sort();
@@ -1533,7 +1720,7 @@ mod tests {
         page.act(Message::Preview("1".into(), Some(handle)));
         assert_eq!(made(&page), ["1", "3"]);
         page.act(Message::Preview("3".into(), None));
-        page.act(Message::Found(found));
+        page.act(Message::Found(found, None));
         assert!(page.previews["1"].is_some() && page.previews["3"].is_none());
         assert_eq!(made(&page), ["1", "3"]);
     }
