@@ -180,6 +180,8 @@ struct Stage {
     // These end in this order: the players draw with the display, and that uses the connection of the screen.
     /// One for each screen
     players: Vec<Player>,
+    /// When they came
+    since: Instant,
     coming: Option<Coming>,
     display: GLDisplayWayland,
     screen: Screen,
@@ -213,6 +215,7 @@ impl Stage {
         let screen = Screen::new()?;
         Ok(Self {
             players: Vec::new(),
+            since: Instant::now(),
             coming: None,
             // SAFETY: see the order above.
             display: unsafe { player::display(screen.connection()) }?,
@@ -342,6 +345,7 @@ impl Stage {
         }
         new.iter().for_each(Player::settle);
         self.players = new;
+        self.since = Instant::now();
         give_back();
         Ok(())
     }
@@ -655,7 +659,9 @@ fn serve() -> Result<()> {
         }
         if let Some(now) = &shown {
             if stage.failed() {
-                if !stage.give_up(now) {
+                // What ran for a minute is not broken. It only starts again, for example after the PC slept.
+                let ran = stage.since.elapsed() > minute();
+                if !ran && !stage.give_up(now) {
                     broken.insert(now.id.clone());
                     if settings.shown().is_some_and(|wanted| wanted.id == now.id) {
                         chosen = go_on(&config, &settings, &now.id, &broken)?;

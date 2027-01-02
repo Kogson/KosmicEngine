@@ -41,6 +41,8 @@ use crate::{
 
 /// Whoever doesn't listen or draw for so long is broken.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// A scene that plays and has no new picture for so long hangs. Its player says nothing if the graphics card fails.
+const STUCK: Duration = Duration::from_secs(10);
 /// So many newer pictures have to be there before one is given back. Until then it may still be drawn.
 const KEPT: usize = 2;
 /// Bytes of its log. The reason is at the end.
@@ -204,6 +206,8 @@ struct State {
     drawn: Option<(u32, u32)>,
     /// When the first picture came
     first: Option<Instant>,
+    /// When the last one came, or when it had to go on
+    drew: Instant,
     /// What it wants to hear about, and the number of that wish
     wants: (u64, Vec<String>),
     /// So many pieces of music it got.
@@ -230,6 +234,7 @@ impl State {
             picture: None,
             drawn: None,
             first: None,
+            drew: Instant::now(),
             wants: (0, Vec::new()),
             heard: 0,
             sound: None,
@@ -274,6 +279,7 @@ impl State {
     fn pause(&mut self, on: bool) {
         if std::mem::replace(&mut self.paused, on) != on {
             self.until = None;
+            self.drew = Instant::now();
             self.say(if on { &Say::Pause } else { &Say::Play });
             self.attend();
         }
@@ -283,8 +289,15 @@ impl State {
     fn play(&mut self) {
         let until = self.paused.then(|| Instant::now() + MOMENT);
         if std::mem::replace(&mut self.until, until).is_none() {
+            self.drew = Instant::now();
             self.say(&Say::Play);
         }
+    }
+
+    /// Whether nothing comes although it should draw
+    fn hangs(&self) -> bool {
+        let rests = self.paused && self.until.is_none();
+        self.first.is_some() && !rests && self.drew.elapsed() > STUCK
     }
 
     /// Whether it hears about that now. Only one that plays where someone sees it does.
@@ -399,7 +412,8 @@ impl State {
     }
 
     fn show(&mut self, picture: gst::Sample) {
-        self.first.get_or_insert_with(Instant::now);
+        self.drew = Instant::now();
+        self.first.get_or_insert(self.drew);
         self.send(&picture);
         self.picture = Some(picture);
         if self.until.is_some_and(|until| until <= Instant::now()) {
@@ -468,7 +482,7 @@ impl Album {
 
 /// Talks with the player until something is wrong.
 fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::convert::Infallible> {
-    log.wait(&door.socket)?;
+    while !log.wait(&door.socket)? {}
     let (player, _) = door.socket.accept()?;
     drop(door);
     player.set_write_timeout(Some(PATIENCE))?;
@@ -478,7 +492,9 @@ fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::conver
     let (mut card, mut timeline, mut album) = (None, None, None);
     let mut shown = VecDeque::new();
     loop {
-        log.wait(&player)?;
+        while !log.wait(&player)? {
+            ensure!(!state.lock().unwrap().hangs(), "The scene's player hangs");
+        }
         let said = talk::listen(&player).map_err(|err| log.rest().unwrap_or(err))?;
         match said {
             Said::Ready(major, minor) => card = Some(open(major, minor)?),
@@ -630,19 +646,19 @@ impl Log {
         true
     }
 
-    /// Until `news` has some. If the player ends before that, this says why.
-    fn wait(&mut self, news: impl AsFd) -> Result<()> {
+    /// Tells whether `news` has some, or that nothing happened for some time. If the player ends, this says why.
+    fn wait(&mut self, news: impl AsFd) -> Result<bool> {
         loop {
             let mut both = [
                 PollFd::new(&news, PollFlags::IN),
                 PollFd::new(&self.from, PollFlags::IN),
             ];
-            until(&mut both, None)?;
+            until(&mut both, Some(STUCK))?;
             let [news, more] = both.map(|one| !one.revents().is_empty());
-            if news {
-                return Ok(());
+            if news || !more {
+                return Ok(news);
             }
-            if more && !self.read() {
+            if !self.read() {
                 return Err(self.ended());
             }
             if let Some(why) = refusal(&String::from_utf8_lossy(&self.end)) {
@@ -1351,6 +1367,31 @@ mod tests {
         state.pause(false);
         state.show(picture());
         assert_eq!(heard(&player), [PLAY]);
+    }
+
+    /// After the PC slept, for example. It draws all the time while it plays, and says nothing if it can't anymore.
+    #[test]
+    fn a_player_that_hangs_is_noticed() {
+        gst::init().unwrap();
+        let picture = || gst::Sample::builder().build();
+        let mut state = State::new(wish(&[]), PathBuf::new());
+        let long_ago = Instant::now().checked_sub(STUCK * 2).unwrap();
+        state.drew = long_ago;
+        assert!(!state.hangs()); // the first picture may take longer
+        state.show(picture());
+        assert!(!state.hangs());
+        state.drew = long_ago;
+        assert!(state.hangs());
+        state.pause(true);
+        state.drew = long_ago;
+        assert!(!state.hangs());
+        state.change(wish(&[("rain", "1")]));
+        state.play(); // for a moment
+        assert!(!state.hangs());
+        state.drew = long_ago;
+        assert!(state.hangs());
+        state.pause(false);
+        assert!(!state.hangs()); // it only starts again
     }
 
     /// It fades, or has another look.
