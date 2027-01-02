@@ -33,7 +33,7 @@ use cosmic_config::{Config, ConfigSet, CosmicConfigEntry};
 
 use gst_gl_wayland::GLDisplayWayland;
 use kosmicengine::{
-    CONFIG, Graphics, Settings, Wallpaper,
+    CONFIG, Graphics, Missing, Settings, Wallpaper,
     background::{self, Background},
     cosmic, cosmic_shows, folder, login,
 };
@@ -122,16 +122,21 @@ fn minute() -> Duration {
     Duration::from_secs(seconds.and_then(|text| text.parse().ok()).unwrap_or(60))
 }
 
-/// Makes the next wallpaper that is not known to be broken the current one. Tells whether there is one.
-fn go_on(config: &Config, settings: &Settings, id: &str, broken: &HashSet<String>) -> Result<bool> {
+/// Makes the next wallpaper that is not known to be broken the current one. Tells which one, if there is one.
+fn go_on(
+    config: &Config,
+    settings: &Settings,
+    id: &str,
+    broken: &HashSet<String>,
+) -> Result<Option<String>> {
     let Some((next, round)) = settings.next(id, broken) else {
-        return Ok(false);
+        return Ok(None);
     };
     if settings.shuffle {
         config.set("round", round)?;
     }
-    config.set("current", next)?;
-    Ok(true)
+    config.set("current", next.clone())?;
+    Ok(Some(next))
 }
 
 /// Gives the memory of old players back to the system. The C library keeps up to 13 MB of each for later.
@@ -163,9 +168,10 @@ fn hurry() {
 
 /// What is behind the windows right now
 struct Stage {
-    // These three end in this order: the players draw with the display, and that uses the connection of the screen.
+    // These end in this order: the players draw with the display, and that uses the connection of the screen.
     /// One for each screen
     players: Vec<Player>,
+    coming: Option<Coming>,
     display: GLDisplayWayland,
     screen: Screen,
     bell: UnixStream,
@@ -179,6 +185,16 @@ struct Stage {
     failed: Arc<Mutex<HashSet<String>>>,
     /// The graphics card's decoders, while the processor has to do it
     ranks: Vec<(gst::ElementFactory, gst::Rank)>,
+    /// Why a scene only shows its picture
+    lacks: Option<Missing>,
+}
+
+/// A scene takes seconds until it can be seen. Meanwhile everything goes on.
+struct Coming {
+    wallpaper: Wallpaper,
+    players: Vec<Player>,
+    /// How it appears
+    fade: Duration,
 }
 
 impl Stage {
@@ -188,6 +204,7 @@ impl Stage {
         let screen = Screen::new()?;
         Ok(Self {
             players: Vec::new(),
+            coming: None,
             // SAFETY: see the order above.
             display: unsafe { player::display(screen.connection()) }?,
             screen,
@@ -198,7 +215,37 @@ impl Stage {
             copy: None,
             failed: Arc::default(),
             ranks: Vec::new(),
+            lacks: None,
         })
+    }
+
+    /// What was wanted last: it comes, or is `shown` already.
+    fn newest<'a>(&'a self, shown: &'a Option<Wallpaper>) -> Option<&'a Wallpaper> {
+        let coming = self.coming.as_ref().map(|coming| &coming.wallpaper);
+        coming.or(shown.as_ref())
+    }
+
+    /// Its players
+    fn newest_players(&self) -> &[Player] {
+        (self.coming.as_ref()).map_or(&self.players, |coming| &coming.players)
+    }
+
+    /// Nothing plays any more.
+    fn clear(&mut self) {
+        self.coming = None;
+        self.players.clear();
+    }
+
+    /// Whether this is a scene, and something that it needs is not there
+    fn lacks(&mut self, wallpaper: &Wallpaper) -> bool {
+        let missing = wallpaper.is_scene().then(kosmicengine::missing).flatten();
+        if let Some(missing) = missing
+            && self.lacks != Some(missing)
+        {
+            eprintln!("{} only shows its picture: {missing}", wallpaper.name);
+        }
+        self.lacks = missing;
+        missing.is_some()
     }
 
     /// `from` gets the old player of each screen.
@@ -229,7 +276,7 @@ impl Stage {
                     wallpaper,
                     self.copy.as_ref(),
                     &self.graphics,
-                    from(self.players.get(which)),
+                    from(self.newest_players().get(which)),
                     target,
                     &self.display,
                     ringer,
@@ -287,9 +334,6 @@ impl Stage {
         new.iter().for_each(Player::settle);
         self.players = new;
         give_back();
-        if !appear {
-            self.screen.show(false)?;
-        }
         Ok(())
     }
 
@@ -309,10 +353,13 @@ impl Stage {
     fn follow_screens(&mut self, wallpaper: &Wallpaper) -> Result<bool> {
         let changed = self.screen.changed();
         if changed {
-            self.players.clear();
+            self.clear();
             self.screen.renew()?;
-            self.players = self.start(wallpaper, |_| Begin::Picture)?;
-            self.players.iter().for_each(Player::settle);
+            // A scene comes later, like always when nothing plays.
+            if !wallpaper.is_scene() {
+                self.players = self.start(wallpaper, |_| Begin::Picture)?;
+                self.players.iter().for_each(Player::settle);
+            }
         }
         Ok(changed)
     }
@@ -407,48 +454,83 @@ fn serve() -> Result<()> {
     let mut clock = Clock::new(settings.minutes);
     let mut broken = HashSet::new();
     let mut shown: Option<Wallpaper> = None;
+    let mut first = true;
+    let mut chosen = None; // by this program, not by a click
+    let mut by_itself = false; // whether the current one was
     let mut paused = None; // not known for new players
     let mut below = Below::default();
     let mut copies = Copies::default();
     let mut fullscreen_since = None;
     loop {
+        let mut failed = None;
+        if stage.newest(&shown) != shown.as_ref()
+            && let Some(now) = &shown
+            && settings.shown() == Some(now)
+        {
+            // Back to the one that is still there. Both may use the same scene, and it did what the other one wanted.
+            stage.coming = None;
+            for player in &stage.players {
+                player.change(now, &settings.graphics);
+            }
+        }
         if !settings.on || settings.shown().is_none() {
+            stage.coming = None;
             if shown.take().is_some() || before.exists() {
                 background::bring_back(&cosmic(), &before)?;
                 stage.fade_to(Vec::new(), Duration::from_secs_f32(settings.graphics.fade))?;
+                stage.screen.show(false)?;
             }
-        } else if let Some(wanted) = settings.shown().cloned()
+        } else if let Some(wanted) = settings.shown()
             && !broken.contains(&wanted.id)
-            && (shown.as_ref() != Some(&wanted)
+            && (stage.newest(&shown) != Some(wanted)
                 || stage.graphics != settings.graphics
-                || stage.outdated(&wanted))
+                || stage.outdated(wanted))
         {
+            let other = (stage.newest(&shown)).is_none_or(|now| now.id != wanted.id);
             match show(
                 &mut stage,
-                &wanted,
-                shown.as_ref(),
+                wanted,
+                &mut shown,
                 settings.graphics,
                 &before,
+                by_itself,
             ) {
-                Ok(()) if shown.as_ref().is_some_and(|now| now.id == wanted.id) => {
-                    paused = None;
-                    shown = Some(wanted);
-                }
                 Ok(()) => {
-                    if shown.is_none() {
-                        let time = start.elapsed().as_secs_f32();
-                        println!("{} is there after {time:.1} s", wanted.name);
-                    }
-                    clock.last = start.elapsed();
                     paused = None;
-                    shown = Some(wanted);
+                    if other {
+                        clock.last = start.elapsed();
+                    }
                 }
+                Err(err) => failed = Some((wanted.clone(), err)),
+            }
+        }
+        let mut soon = None;
+        if let Some(coming) = &mut stage.coming {
+            match ready(&mut coming.players) {
+                Ok(None) => {
+                    if shown
+                        .as_ref()
+                        .is_none_or(|now| now.id != coming.wallpaper.id)
+                    {
+                        clock.last = start.elapsed();
+                    }
+                    arrive(&mut stage, &mut shown, &before)?;
+                    paused = None;
+                }
+                Ok(time) => soon = time,
                 Err(err) => {
-                    eprintln!("{} is skipped: {err:#}", wanted.name);
-                    broken.insert(wanted.id.clone());
-                    go_on(&config, &settings, &wanted.id, &broken)?;
+                    failed = Some((coming.wallpaper.clone(), err));
+                    stage.coming = None;
                 }
             }
+        }
+        if first
+            && let Some(now) = &shown
+            && !(stage.players.is_empty() && now.needs_player())
+        {
+            first = false;
+            let time = start.elapsed().as_secs_f32();
+            println!("{} is there after {time:.1} s", now.name);
         }
 
         let fullscreen = stage.screen.fullscreen();
@@ -462,39 +544,64 @@ fn serve() -> Result<()> {
         }
         let awake = start.elapsed();
         // shortcut: with more screens the others still show it, so there it only pauses.
+        let others = stage.screen.surfaces().is_ok_and(|all| all.len() > 1);
         let mut let_go = None;
-        if !(fullscreen && graphics.pause_fullscreen) {
+        if !(fullscreen && graphics.pause_fullscreen) || others {
             fullscreen_since = None;
-        } else if stage.players.len() == 1 {
+        } else {
             let since = *fullscreen_since.get_or_insert(awake);
             let left = (since + LET_GO_AFTER).saturating_sub(awake);
-            if left.is_zero() {
-                stage.players.clear();
+            if stage.newest_players().is_empty() {
+                // There is nothing to let go.
+            } else if left.is_zero() {
+                stage.clear();
                 give_back();
             } else {
                 let_go = Some(left);
             }
         }
         if fullscreen_since.is_none()
-            && stage.players.is_empty()
-            && let Some(now) = shown.as_ref().filter(|now| now.needs_player())
+            && stage.newest_players().is_empty()
+            && failed.is_none()
+            && let Some(now) = &shown
+            && now.needs_player()
+            && !broken.contains(&now.id)
+            && !stage.lacks(now)
             && stage
                 .screen
                 .surfaces()
                 .is_ok_and(|screens| !screens.is_empty())
         {
             // Like after logging in: COSMIC's picture starts to move.
-            let new = stage.start(now, |_| Begin::Picture)?;
-            stage.fade_to(new, QUICK_FADE)?;
-            paused = None;
-            continue;
+            match stage.start(now, |_| Begin::Picture) {
+                Ok(players) if now.is_scene() => {
+                    stage.coming = Some(Coming {
+                        wallpaper: now.clone(),
+                        players,
+                        fade: QUICK_FADE,
+                    });
+                    continue;
+                }
+                Ok(players) => {
+                    stage.fade_to(players, QUICK_FADE)?;
+                    paused = None;
+                    continue;
+                }
+                Err(err) => failed = Some((now.clone(), err)),
+            }
+        }
+        if let Some((wallpaper, err)) = failed {
+            eprintln!("{} is skipped: {err:#}", wallpaper.name);
+            broken.insert(wallpaper.id.clone());
+            chosen = go_on(&config, &settings, &wallpaper.id, &broken)?;
         }
         let on = settings.on && settings.shown().is_some();
         if on && clock.due(awake, fullscreen) {
             // What did not work may work now, for example after the PC slept.
             broken.clear();
             let now = settings.shown().map_or("", |now| &now.id);
-            if !go_on(&config, &settings, now, &broken)? && shown.is_none() {
+            chosen = go_on(&config, &settings, now, &broken)?;
+            if chosen.is_none() && stage.newest_players().is_empty() {
                 continue;
             }
         }
@@ -514,9 +621,7 @@ fn serve() -> Result<()> {
                 }
             }
         }
-        if let Some(left) = let_go {
-            time = Some(time.map_or(left, |time| time.min(left)));
-        }
+        time = time.into_iter().chain(let_go).chain(soon).min();
         if on && settings.graphics.pause_battery {
             time = Some(time.map_or(LOOK_AT_BATTERY, |time| time.min(LOOK_AT_BATTERY)));
         }
@@ -531,15 +636,23 @@ fn serve() -> Result<()> {
             {
                 broken.clear();
             }
+            if new.current != settings.current {
+                by_itself = chosen.take().as_ref() == Some(&new.current);
+                if !by_itself {
+                    broken.remove(&new.current); // a click gives it another try
+                }
+            }
             settings = new;
         }
         if let Some(now) = &shown {
             if stage.failed() {
                 if !stage.give_up(now) {
                     broken.insert(now.id.clone());
-                    go_on(&config, &settings, &now.id, &broken)?;
+                    if settings.shown().is_some_and(|wanted| wanted.id == now.id) {
+                        chosen = go_on(&config, &settings, &now.id, &broken)?;
+                    }
                 }
-                stage.players.clear();
+                stage.clear();
                 shown = None;
             } else if now.needs_player() && stage.follow_screens(now)? {
                 paused = None;
@@ -632,7 +745,8 @@ impl Copies {
         awake: Duration,
         stage: &Stage,
     ) -> Result<Option<Duration>> {
-        let Some(size) = stage.size().filter(|_| !stage.players.is_empty()) else {
+        let plays = !stage.players.is_empty() && stage.coming.is_none();
+        let Some(size) = stage.size().filter(|_| plays) else {
             return Ok(None);
         };
         let wanted = loops::name(now, size);
@@ -695,23 +809,31 @@ fn forget_others(picture: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `now` is what is shown already.
+/// A scene only starts to come. Until then there is its picture, or with `keep` whatever plays now.
 fn show(
     stage: &mut Stage,
     wallpaper: &Wallpaper,
-    now: Option<&Wallpaper>,
+    shown: &mut Option<Wallpaper>,
     graphics: Graphics,
     before: &Path,
+    keep: bool,
 ) -> Result<()> {
     let old = std::mem::replace(&mut stage.graphics, graphics);
-    let same = now.filter(|now| now.id == wallpaper.id && now.file == wallpaper.file);
+    let now = stage.newest(shown).cloned();
+    let same = (now.as_ref()).filter(|now| now.id == wallpaper.id && now.file == wallpaper.file);
     if let Some(now) = same
         && now.needs_player() == wallpaper.needs_player()
         && Player::fits((&now.look, &old), (&wallpaper.look, &graphics))
         && !stage.outdated(wallpaper)
     {
-        for player in &stage.players {
+        for player in stage.newest_players() {
             player.change(wallpaper, &graphics);
+        }
+        let coming = stage.coming.as_mut().map(|coming| &mut coming.wallpaper);
+        for place in coming.into_iter().chain(shown) {
+            if place.id == wallpaper.id {
+                place.clone_from(wallpaper);
+            }
         }
         return Ok(());
     }
@@ -721,27 +843,51 @@ fn show(
     // After logging in COSMIC shows the picture of the last wallpaper already.
     let there = now.is_none() && background.is_there(&cosmic());
     // First the video: if it does not play, the desktop stays as it is.
-    let new = if wallpaper.needs_player() {
-        let mut new = stage.start(wallpaper, |old| match same.and(old) {
+    let mut new = if wallpaper.needs_player() && !stage.lacks(wallpaper) {
+        stage.start(wallpaper, |old| match same.and(old) {
             _ if there => Begin::Picture,
             Some(old) => Begin::Old(old),
             None => Begin::Start,
-        })?;
-        while let Some(time) = ready(&mut new)? {
-            stage.rang |= stage.screen.wait(&stage.bell, Some(time))?;
-        }
-        new
+        })?
     } else {
         Vec::new()
     };
+    let mut fade = Duration::from_secs_f32(graphics.fade);
+    if same.is_some() || there {
+        fade = QUICK_FADE;
+    }
+    stage.coming = None;
+    if wallpaper.is_scene() && !new.is_empty() {
+        let keep = (keep || same.is_some()) && !stage.players.is_empty();
+        stage.coming = Some(Coming {
+            wallpaper: wallpaper.clone(),
+            players: std::mem::take(&mut new),
+            fade: if keep { fade } else { QUICK_FADE },
+        });
+        if keep {
+            return Ok(());
+        }
+    }
     background::remember(&cosmic(), before)?;
     background.apply(&cosmic())?;
-    let fade = Duration::from_secs_f32(graphics.fade);
-    let quick = same.is_some() || there;
-    stage.fade_to(new, if quick { QUICK_FADE } else { fade })?;
-    // What came during the fade
-    if wallpaper.needs_player() {
-        stage.follow_screens(wallpaper)?;
+    stage.fade_to(new, fade)?;
+    *shown = Some(wallpaper.clone());
+    let plays = wallpaper.needs_player();
+    stage.screen.show(plays)?;
+    if plays {
+        stage.follow_screens(wallpaper)?; // what came during the fade
+    }
+    Ok(())
+}
+
+/// The scene that was coming can be seen now.
+fn arrive(stage: &mut Stage, shown: &mut Option<Wallpaper>, before: &Path) -> Result<()> {
+    if let Some(new) = stage.coming.take() {
+        background::remember(&cosmic(), before)?;
+        Background::of(&new.wallpaper.picture()).apply(&cosmic())?;
+        stage.fade_to(new.players, new.fade)?;
+        stage.follow_screens(&new.wallpaper)?;
+        *shown = Some(new.wallpaper);
     }
     Ok(())
 }

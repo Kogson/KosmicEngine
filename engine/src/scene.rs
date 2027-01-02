@@ -227,10 +227,8 @@ impl State {
         if other_size {
             self.ask();
         }
-        if self.paused {
-            if other_size || !news.is_empty() {
-                self.play();
-            }
+        if self.paused && (other_size || !news.is_empty()) {
+            self.play();
         }
         self.again(); // its film may have another look now
     }
