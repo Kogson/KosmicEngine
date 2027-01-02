@@ -25,7 +25,7 @@ parts() { tr '\n' ' ' <"$share/kosmic/parts"; }
 is() { [ "$2" = "$3" ] || { echo "$1: got \"$2\", wanted \"$3\""; exit 1; }; }
 
 new_home; install
-is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengine kosmicengine-settings login-screen.sh remove.sh "
+is "its own app" "$(entries)$(ls "$app" | tr '\n' ' ')" "KosmicEngine kosmicengine kosmicengine-settings login-screen.sh remove.sh scene-player.sh "
 is "with an icon" "$(cd "$share/icons/hicolor/scalable/apps" && ls)" "io.github.kogson.KosmicEngine.svg"
 is "the entry starts it" "$(sed -n 's/^Exec=//p' "$share/applications/io.github.kogson.KosmicEngine.desktop")" "$app/kosmicengine-settings"
 is "the service starts too" "$(sed -n 's/^ExecStart=//p' "$units/kosmicengine.service")" "$app/kosmicengine"
@@ -74,9 +74,37 @@ is "without dpkg it says what it needs" "$(entries)$(grep -c libav "$HOME/out")$
 new_home; tool dpkg-query 'exit 1'; install; packages # there for other reasons, and knows nothing
 is "the same with an empty dpkg" "$(entries)$(grep -c libav "$HOME/out")$(grep -c apt "$HOME/out")" "KosmicEngine 10"
 
+# What draws scenes comes later, and only for who wants it.
+player() { (cd / && timeout 20 "$app/scene-player.sh") >"$HOME/out" 2>&1 && echo fine || cat "$HOME/out"; }
+drawer() { (cd "$app" && ls -d scenes* 2>/dev/null; cat scenes/owe-scene 2>/dev/null; ls scenes/lib 2>/dev/null | wc -l) | tr '\n' ' '; }
+internet() { tool curl "echo \"\$*\" >>\"\$HOME/log\"; while [ \"\$1\" != -o ]; do shift; done; $1"; } # internet WHAT HAPPENS, \$2 is the file
+internet 'printf "$HOME" | gzip -n | tail -c +11 | head -c -8 >"$2"' # like a part of a .zip
+tool sha256sum 'read -r sum file; [ ${#sum} = 64 ] && [ -s "$file" ] && [ ! -e "$HOME/wrong" ]'
+tool bwrap 'while [ "$1" != --bind ]; do shift; done; mkdir -p "$2/squashfs-root/usr/lib"; cd "$2/squashfs-root/usr/lib"; touch libunneeded.so.1; for name in $(grep -o "[a-z0-9_+-]*\.so[.0-9]*" '"$repo"'/scene-player.sh); do touch "lib$name"; done'
+new_home; install
+is "nobody gets the player unasked" "$(grep -c curl "$HOME/log")$(drawer)" "00 "
+is "the player comes" "$(player)$(drawer)" "finescenes ${HOME}20 "
+is "and can be started" "$(stat -c %a "$app/scenes/owe-scene")" "$(stat -c %a "$app/kosmicengine")"
+is "from its makers, as little as possible" "$(grep -c '^-.*https://github.com/waywallen/' "$HOME/log")$(grep -c -- '-r [0-9]*-[0-9]* .*open-wallpaper-engine-0.4.3-linux-x86_64.zip' "$HOME/log")" "21"
+echo old >"$app/scenes/owe-scene"; touch "$HOME/wrong"
+is "a wrong one changes nothing" "$(player)$(drawer)" "The download is not the right one.scenes old 20 "
+rm "$HOME/wrong"; internet 'echo "curl: (6) Could not resolve host: github.com" >&2; exit 6'
+is "no internet" "$(player)$(drawer)" "The download didn't work: Could not resolve host: github.comscenes old 20 "
+internet 'kill -TERM $PPID; sleep 1; echo something >"$2"'
+is "interrupted" "$(player)$(drawer)" "scenes old 20 "
+mkdir -p "$app/scenes.new/scenes/lib"; touch "$app/scenes.new/scenes/lib/half.so"; internet 'printf "$HOME" | gzip -n | tail -c +11 | head -c -8 >"$2"'
+is "a newer one takes its place" "$(player)$(drawer)" "finescenes ${HOME}20 "
+mv "$work/tools/bwrap" "$work"; tool bwrap 'echo "bwrap: No permissions to create new namespace" >&2; exit 1'
+is "no lock" "$(player)$(drawer)" "The lock for scenes does not work here: No permissions to create new namespacescenes ${HOME}20 "
+tool uname 'echo riscv64'
+is "another processor" "$(player)$(drawer)" "There is no scene player for this kind of processor.scenes ${HOME}20 "
+rm "$work/tools/uname" "$work/tools/curl" "$work/tools/sha256sum" "$work/tools/bwrap"
+mkdir "$app/scenes.new"; remove
+is "removing takes it along" "$(left)$(ls "$share/kosmicengine" 2>/dev/null)" ""
+
 # With Kosmic it is a page there and not an app of its own.
 new_home; KOSMIC=1 install
-is "called by Kosmic" "$(entries)$(ls "$app" | tr '\n' ' ')$(ls "$share")" "kosmicengine login-screen.sh remove.sh kosmicengine"
+is "called by Kosmic" "$(entries)$(ls "$app" | tr '\n' ' ')$(ls "$share")" "kosmicengine login-screen.sh remove.sh scene-player.sh kosmicengine"
 is "and builds no window" "$(grep '^cargo' "$HOME/log")" "cargo build --release --locked -p kosmicengine"
 KOSMIC=1 remove
 is "removed by Kosmic" "$(left)" ""

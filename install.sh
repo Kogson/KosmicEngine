@@ -45,7 +45,7 @@ fi
 built=${BUILT:-${CARGO_TARGET_DIR:-target}/release}
 
 mkdir -p "$app" "$units"
-install -m755 "$built/kosmicengine" remove.sh login-screen.sh "$app"
+install -m755 "$built/kosmicengine" remove.sh login-screen.sh scene-player.sh "$app"
 if $own_window; then
 	mkdir -p "$data/applications"
 	install -m755 "$built/kosmicengine-settings" "$app"
