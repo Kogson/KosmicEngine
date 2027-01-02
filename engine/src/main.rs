@@ -11,6 +11,8 @@ mod player;
 mod read;
 mod screen;
 mod smooth;
+#[allow(dead_code)] // until something plays scenes
+mod talk;
 mod ways;
 
 use std::{
