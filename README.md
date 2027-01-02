@@ -56,7 +56,7 @@ good, bad and libav, and for scenes also `bubblewrap` and `curl`.
 
 If you have [Wallpaper Engine](https://store.steampowered.com/app/431960) in Steam, there is "From Steam" next to the "+".
 It shows the videos and scenes you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its
-own look, shuffle and the login screen, which shows a photo of a scene.
+own look, shuffle and the login screen.
 
 ![The page "From Steam" with eight scenes and videos, and a button to add each of them](pictures/steam.jpg)
 
@@ -92,6 +92,7 @@ out. The login box waits until it plays, but never longer than 5 seconds. COSMIC
 wallpaper only plays behind it.
 
 This asks for your password, because the login screen belongs to the system. After an update, switch it off and on again.
+Do that too if you switched it on before you had the scene player: until then, scenes are a photo there.
 Without the window, `sudo /usr/local/lib/kosmicengine/login-screen.sh --remove` undoes it.
 
 ### AI improve

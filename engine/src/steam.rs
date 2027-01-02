@@ -45,6 +45,11 @@ pub fn assets(home: &Path) -> Option<PathBuf> {
         .find(|assets| assets.is_dir())
 }
 
+/// Where they are in a home folder with Steam as usual
+pub fn usual(home: &Path) -> PathBuf {
+    home.join(STEAM[0]).join(ASSETS)
+}
+
 /// What one of these files says
 pub fn json(file: &Path) -> Option<Value> {
     if fs::metadata(file).ok()?.len() > LARGEST {

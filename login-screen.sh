@@ -26,28 +26,32 @@ home=$(getent passwd "$user" | cut -d: -f6)
 # The programs belong to root: nobody else may decide what runs where passwords are typed.
 install -d "$lib" "${start%/*}"
 install -m755 "${BUILT:-$home/.local/share/kosmicengine}/kosmicengine" "$lib"
+# What draws scenes, if it is there. Without it they are a photo.
+rm -rf "$lib/scenes"
+[ ! -d "$home/.local/share/kosmicengine/scenes" ] || cp -rL "$home/.local/share/kosmicengine/scenes" "$lib"
 [ "$0" -ef "$lib/login-screen.sh" ] || install -m755 "$0" "$lib/login-screen.sh"
 # One clear pixel
 echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII= | base64 -d >"$lib/clear.png"
 cat >"$lib/login" <<'END'
 #!/bin/sh
 # Runs as the user of the login screen: COSMIC's own login screen, with the wallpaper behind it.
-left=/var/lib/kosmicengine/cosmic
+left=/var/lib/kosmicengine
 own=$XDG_RUNTIME_DIR/kosmicengine
-ours() { XDG_CONFIG_HOME="$own" XDG_DATA_HOME="$own" XDG_STATE_HOME="$own" MALLOC_ARENA_MAX=2 "$@"; }
-if [ -d $left ] && rm -rf "$own" && mkdir "$own" && cp -r $left "$own"; then
-	ours /usr/local/lib/kosmicengine/kosmicengine >"$own/says" 2>&1 &
-	# The login box comes when the video is there, and after 5 seconds in any case.
+ours() { env XDG_CONFIG_HOME="$own" XDG_DATA_HOME="$own" XDG_STATE_HOME="$own" MALLOC_ARENA_MAX=2 "$@"; }
+if [ -d $left/cosmic ] && rm -rf "$own" && mkdir -p "$own/kosmicengine" && cp -r $left/cosmic "$own"; then
+	ln -s /usr/local/lib/kosmicengine/scenes "$own/kosmicengine"
+	# The picture, like on the desktop: a photo is nothing else, and everything that plays comes over it.
+	ours cosmic-bg &
+	# With a TRIGGER_UNIT it waits for that one. The files that scenes share are in $left like in a home folder.
+	ours TRIGGER_UNIT=login XDG_CACHE_HOME="$HOME/.cache" HOME=$left \
+		/usr/local/lib/kosmicengine/kosmicengine >"$own/says" 2>&1 &
+	# The login box comes when the wallpaper is there, and after 5 seconds in any case.
 	tries=50
-	until grep -q 'is there after' "$own/says"; do
+	until grep -qE 'is there after|is skipped|only shows' "$own/says" || [ $tries = 0 ]; do
 		tries=$((tries - 1))
-		if [ $tries = 0 ] || grep -q 'is skipped' "$own/says"; then
-			ours cosmic-bg & # its picture instead
-			break
-		fi
 		sleep .1
 	done
-	grep -E 'is there after|is skipped|rror' "$own/says" | systemd-cat -t kosmicengine
+	grep -E 'is there after|is skipped|only shows|rror' "$own/says" | systemd-cat -t kosmicengine
 fi
 exec cosmic-greeter
 END

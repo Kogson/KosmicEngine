@@ -65,6 +65,7 @@ fn main() -> Result<()> {
             read(&config()?),
             Path::new(login::FOLDER),
             &cosmic_shows(),
+            login::assets(&std::env::home_dir().unwrap_or_default()).as_deref(),
         )?),
         ["--picture", file, to] => {
             let (file, to) = (Path::new(file), Path::new(to));
