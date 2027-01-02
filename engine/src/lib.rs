@@ -276,6 +276,10 @@ pub struct Wallpaper {
     pub options: BTreeMap<String, String>,
 }
 
+pub fn is_scene(file: &Path) -> bool {
+    file.extension() == Some("pkg".as_ref())
+}
+
 /// Whether the end of this copy goes over into its start
 pub fn is_around(file: &Path) -> bool {
     file.to_string_lossy().ends_with("-around.mp4")
@@ -332,7 +336,7 @@ impl Wallpaper {
 
     /// Whether another program draws it all the time. It has no end, and the file is no video.
     pub fn is_scene(&self) -> bool {
-        Path::new(&self.file).extension() == Some("pkg".as_ref())
+        is_scene(Path::new(&self.file))
     }
 
     /// The file that was added
@@ -359,8 +363,12 @@ impl Wallpaper {
         // COSMIC only notices another picture if it has another name.
         let mut hash = DefaultHasher::new();
         (file.file_name(), format!("{look:?}")).hash(&mut hash);
+        let options = self.is_scene() && !self.options.is_empty();
+        if options {
+            self.options.hash(&mut hash);
+        }
         let name = format!("look-{:016x}.jpg", hash.finish());
-        (look != normal).then(|| file.with_file_name(name))
+        (look != normal || options).then(|| file.with_file_name(name))
     }
 
     /// What COSMIC shows: below a video, and instead of one when it is a picture. With its look, once that is made.
@@ -701,6 +709,20 @@ mod tests {
         wallpaper.look.hue = 0.6;
         assert_ne!(wallpaper.still(), Some(green));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn still_names_follow_the_options() {
+        let mut scene = settings(&["1"]).list.remove(0);
+        (scene.file, scene.moving) = ("/1/wallpaper.pkg".into(), true);
+        assert_eq!(scene.still(), None);
+        scene.options.insert("snow".into(), "false".into());
+        let without = scene.still().unwrap();
+        assert_eq!(without.parent(), Some(Path::new("/1")));
+        scene.options.insert("snow".into(), "true".into());
+        assert_ne!(scene.still().unwrap(), without);
+        scene.file = "/1/wallpaper.mp4".into(); // there they mean nothing
+        assert_eq!(scene.still(), None);
     }
 
     #[test]

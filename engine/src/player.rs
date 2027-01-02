@@ -5,6 +5,7 @@
 //! 180 pictures a second, and where the video starts again it froze.
 
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, c_char, c_int, c_uint, c_void},
     fs::File,
     io::{BufReader, Write},
@@ -29,7 +30,7 @@ use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_client::{Connection, Proxy};
 
 use crate::{
-    scene::{Scene, Wish},
+    scene::{Scene, Wish, opening},
     screen::Target,
     smooth::Smooth,
 };
@@ -1065,6 +1066,28 @@ pub fn picture(file: &Path, to: &Path) -> Result<bool> {
 /// The same picture the way the wallpaper looks on a screen of this size. The video starts there too, so after logging in
 /// it only begins to move.
 pub fn still(wallpaper: &Wallpaper, screen: (u32, u32), to: &Path) -> Result<()> {
+    if wallpaper.is_scene() {
+        // From its photo, or from a new one if it has other options
+        let file = Path::new(&wallpaper.file);
+        let new = to.with_extension("photo");
+        let other = !wallpaper.options.is_empty();
+        if other {
+            photo(file, &wallpaper.options, &new)?;
+        }
+        let photo = if other {
+            &new
+        } else {
+            &file.with_file_name("picture.jpg")
+        };
+        let picture = Wallpaper {
+            file: photo.to_string_lossy().into(),
+            moving: false,
+            ..wallpaper.clone()
+        };
+        let made = still(&picture, screen, to);
+        let _ = std::fs::remove_file(new);
+        return made;
+    }
     gst::init()?;
     let Drawing {
         mut chain, paint, ..
@@ -1109,18 +1132,100 @@ fn take(file: &Path, chain: &[gst::Element], to: &Path) -> Result<bool> {
         }
         let sample = (sink.property::<Option<gst::Sample>>("last-sample"))
             .context("There is no picture in it")?;
-        let jpeg = gst::Caps::new_empty_simple("image/jpeg");
-        let jpeg =
-            gst_video::convert_sample(&sample, &jpeg, Some(gst::ClockTime::from_seconds(10)))?;
-        let jpeg = jpeg
-            .buffer()
-            .context("There is no picture in it")?
-            .map_readable()?;
-        std::fs::write(to, &jpeg)?;
+        save(&sample, to)?;
         Ok(length.is_some())
     })();
     let _ = pipeline.set_state(gst::State::Null);
     taken
+}
+
+fn save(sample: &gst::Sample, to: &Path) -> Result<()> {
+    let jpeg = gst::Caps::new_empty_simple("image/jpeg");
+    let jpeg = gst_video::convert_sample(sample, &jpeg, Some(gst::ClockTime::from_seconds(10)))?;
+    let jpeg = jpeg.buffer().context("There is no picture in it")?;
+    std::fs::write(to, &jpeg.map_readable()?)?;
+    Ok(())
+}
+
+/// Changes nothing.
+const SAME: &str = "
+void main() {
+    gl_FragColor = vec4(texture2D(tex, v_texcoord).rgb, 1.0);
+}";
+
+/// A photo of a scene is so large, or larger to one side.
+const PHOTO: (u32, u32) = (2160, 2160);
+
+/// Saves a picture of a scene as soon as it has opened, without showing it. Tells how many seconds that took.
+pub fn photo(file: &Path, options: &BTreeMap<String, String>, to: &Path) -> Result<f32> {
+    gst::init()?;
+    let wish = Wish {
+        size: PHOTO,
+        rate: 10,
+        speed: 1.0,
+        options: options.clone(),
+    };
+    let scene = Scene::new(file, wish)?;
+    let sink = gst_app::AppSink::builder()
+        .caps(&"video/x-raw, format=RGBA".parse::<gst::Caps>()?)
+        .sync(false)
+        .max_buffers(1)
+        .drop(true)
+        .build();
+    // The pictures belong to the player. Only what is drawn from them can be read.
+    let draw = make("glshader")?;
+    draw.set_property("fragment", format!("{HEAD}{SAME}"));
+    let chain = [
+        scene.feed().upcast(),
+        make("glupload")?,
+        make("glcolorconvert")?,
+        draw,
+        make("gldownload")?,
+        sink.clone().upcast(),
+    ];
+    let pipeline = gst::Pipeline::new();
+    pipeline.add_many(&chain)?;
+    gst::Element::link_many(&chain)?;
+    let bus = pipeline.bus().context("The pipeline has no bus")?;
+    let mut talk = None;
+    let taken = (|| {
+        pipeline.set_state(gst::State::Ready)?;
+        talk = scene.begin();
+        pipeline.set_state(gst::State::Playing)?;
+        let (mut last, mut seen) = (Instant::now(), Vec::new());
+        loop {
+            let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
+                has_picture(bus.pop_filtered(&[gst::MessageType::Error]))?;
+                ensure!(last.elapsed() < PATIENCE, "It does not start");
+                continue;
+            };
+            last = Instant::now();
+            let time = scene.running().unwrap_or_default().as_secs_f32();
+            seen.push((time, brightness(&sample)?));
+            if let Some(seconds) = opening(&seen) {
+                save(&sample, to)?;
+                return Ok(seconds);
+            }
+        }
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    drop(scene);
+    if let Some(talk) = talk {
+        let _ = talk.join();
+    }
+    taken
+}
+
+/// From 0 to 255
+fn brightness(sample: &gst::Sample) -> Result<f32> {
+    let picture = sample.buffer().context("There is no picture in it")?;
+    let picture = picture.map_readable()?;
+    let (mut sum, mut count) = (0, 0);
+    for pixel in picture.chunks_exact(4).step_by(37) {
+        sum += pixel[..3].iter().copied().map(u64::from).sum::<u64>();
+        count += 3;
+    }
+    Ok(sum as f32 / count.max(1) as f32)
 }
 
 /// A video as single pictures, as fast as they can be decoded

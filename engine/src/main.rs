@@ -16,7 +16,7 @@ mod talk;
 mod ways;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::Write,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -65,8 +65,14 @@ fn main() -> Result<()> {
             &cosmic_shows(),
         )?),
         ["--picture", file, to] => {
-            let moving = player::picture(Path::new(file), Path::new(to))?;
-            println!("{}", if moving { "moving" } else { "still" });
+            let (file, to) = (Path::new(file), Path::new(to));
+            if kosmicengine::is_scene(file) {
+                let opening = player::photo(file, &BTreeMap::new(), to)?;
+                println!("moving {opening:.1}");
+            } else {
+                let moving = player::picture(file, to)?;
+                println!("{}", if moving { "moving" } else { "still" });
+            }
             Ok(())
         }
         ["--still", id, width, height] => still(id, (width.parse()?, height.parse()?)),
@@ -683,6 +689,8 @@ struct Below {
     /// When it was wanted first
     since: Duration,
     asked: bool,
+    /// There is only one at a time. That of a scene takes seconds.
+    busy: Arc<AtomicBool>,
 }
 
 impl Below {
@@ -709,8 +717,11 @@ impl Below {
         let left = (self.since + STILL_AFTER).saturating_sub(awake);
         // shortcut: for the first screen. Others of another shape show a bit more or less until the video plays.
         let screen = stage.screen.surfaces()?.first().map(|target| target.size);
-        if self.asked || !left.is_zero() {
-            return Ok((!self.asked).then_some(left));
+        if self.asked || self.busy.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !left.is_zero() {
+            return Ok(Some(left));
         }
         if let Some((width, height)) = screen {
             self.asked = true;
@@ -718,8 +729,11 @@ impl Below {
             let mut make = Command::new("/proc/self/exe");
             make.args(["--still", &now.id, &width.to_string(), &height.to_string()]);
             let mut make = make.spawn()?;
+            self.busy.store(true, Ordering::Relaxed);
+            let busy = self.busy.clone();
             std::thread::spawn(move || {
                 let _ = make.wait();
+                busy.store(false, Ordering::Relaxed);
                 let _ = ringer.write(&[1]);
             });
         }

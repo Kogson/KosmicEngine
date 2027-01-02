@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,13 @@ const LOG: usize = 4096;
 const SPEED: &str = "waywallen.playback_speed";
 /// Its other settings. Everything else that changes is an option of the scene.
 const THEIRS: [&str; 4] = ["fps", "volume", "enable_audio", "test_pattern"];
+/// It has opened if it is nearly as bright for so many seconds.
+const CALM: f32 = 4.0;
+const NEARLY: f32 = 0.9;
+/// Nobody sees a brightness below that.
+const BLACK: f32 = 2.0;
+/// No opening is longer.
+const LONGEST: f32 = *kosmicengine::Wallpaper::INTRO.end();
 /// So long a scene that rests draws after a change. Some of them react slowly.
 const MOMENT: Duration = Duration::from_secs(1);
 
@@ -117,19 +124,18 @@ impl Scene {
     }
 
     /// Starts to talk with the player. The film has to be READY: then it knows what it can show, and hears of problems.
-    pub fn begin(&self) {
-        let Some((door, mut log)) = self.start.lock().unwrap().take() else {
-            return;
-        };
+    /// Once the scene is gone this thread gives its pictures back. Whoever ends the program has to wait for that.
+    pub fn begin(&self) -> Option<JoinHandle<()>> {
+        let (door, mut log) = self.start.lock().unwrap().take()?;
         let state = self.state.clone();
-        thread::spawn(move || {
+        Some(thread::spawn(move || {
             let Err(err) = listen(&state, door, &mut log);
             let mut state = state.lock().unwrap();
             state.ended = true;
             for film in state.films() {
                 gst::element_error!(film, gst::ResourceError::Read, ("{err:#}"));
             }
-        });
+        }))
     }
 
     /// It only hears about what is different.
@@ -455,6 +461,32 @@ fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::conver
             Said::Other => {}
         }
     }
+}
+
+/// How many seconds a scene takes to open, from black for example. `seen` is when it was how bright (0 to 255), since its
+/// first picture. Without an answer someone has to go on looking.
+pub fn opening(seen: &[(f32, f32)]) -> Option<f32> {
+    let now = seen.last()?.0;
+    let last = |seconds: f32| {
+        let recent = seen.iter().filter(move |(time, _)| now - time <= seconds);
+        recent.map(|(_, bright)| *bright)
+    };
+    // From when on it was always nearly as bright as now
+    let bright = last(CALM).fold(0.0, f32::max);
+    let darker = |(_, before): &(f32, f32)| *before < bright * NEARLY;
+    let end = match seen.iter().rposition(darker) {
+        Some(last) => seen.get(last + 1).map_or(now, |one| one.0),
+        None => 0.0,
+    };
+    if bright > BLACK && now - end >= CALM {
+        return Some(end);
+    }
+    // It is never calm. Then it has opened when it is as bright for the first time as it is at least later.
+    let least = last(LONGEST / 2.0).fold(f32::MAX, f32::min);
+    let first = seen
+        .iter()
+        .position(|(_, bright)| *bright >= least * NEARLY)?;
+    (now >= LONGEST).then(|| if first > 0 { seen[first].0 } else { 0.0 })
 }
 
 /// The socket that the player gets. Only one comes in, then it is gone.
@@ -785,6 +817,68 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Looks at a scene that was so bright, twice a second, until it is known.
+    fn opens(curve: &[f32]) -> Option<f32> {
+        let seen: Vec<_> = (curve.iter().enumerate())
+            .map(|(which, bright)| (which as f32 / 2.0, *bright))
+            .collect();
+        (1..=seen.len()).find_map(|so_far| opening(&seen[..so_far]))
+    }
+
+    /// As measured
+    #[test]
+    fn an_opening_from_black_ends_when_it_is_bright() {
+        let slow = [
+            0., 2., 4., 6., 9., 12., 16., 21., 25., 30., 35., 41., 46., 51., 56., 61., 65., 69.,
+            73., 76., 79., 82., 84., 86., 87., 89., 90., 91., 91., 91., 91., 91., 91., 91., 91.,
+            91.,
+        ];
+        assert_eq!(opens(&slow), Some(10.5));
+        let dark = [0.; 10];
+        let moving = [
+            13., 25., 26., 26., 26., 25., 26., 26., 27., 26., 26., 27., 27., 26.,
+        ];
+        assert_eq!(opens(&[&dark[..], &moving].concat()), Some(5.5));
+        let sudden = [8., 24., 24., 24., 24., 24., 24., 24., 24., 24., 24.];
+        assert_eq!(opens(&[&dark[..], &sudden].concat()), Some(5.5));
+        let night = [
+            0., 0., 0., 0., 0., 1., 4., 9., 13., 16., 16., 16., 16., 16., 15., 15., 15., 15., 15.,
+        ];
+        assert_eq!(opens(&night), Some(4.5));
+    }
+
+    #[test]
+    fn no_opening() {
+        assert_eq!(opens(&[149.; 9]), Some(0.0));
+        assert_eq!(opens(&[149.; 8]), None); // it may still change
+        let darker = [70., 58., 46., 45., 44., 44., 44., 43., 43., 42., 42.];
+        assert_eq!(opens(&darker), Some(0.0));
+    }
+
+    #[test]
+    fn lightning_does_not_count() {
+        let flashes = |curve: &[f32]| opens(&curve.repeat(20));
+        assert_eq!(
+            flashes(&[
+                20., 20., 20., 20., 200., 20., 20., 20., 20., 20., 20., 20., 20., 20., 20.
+            ]),
+            Some(0.0)
+        );
+        assert_eq!(flashes(&[20., 20., 20., 20., 200.]), Some(0.0)); // never calm
+        let early = [
+            0., 0., 200., 0., 0., 0., 20., 20., 20., 20., 20., 20., 20., 20., 20.,
+        ];
+        assert_eq!(opens(&early), Some(3.0));
+    }
+
+    #[test]
+    fn a_dark_scene_is_no_endless_opening() {
+        assert_eq!(opens(&[1.0; 60]), None);
+        assert_eq!(opens(&[1.0; 61]), Some(0.0));
+        let blinks = [[0.0, 100.0]; 31];
+        assert_eq!(opens(blinks.as_flattened()), Some(0.0));
     }
 
     /// The script tells what it sees.

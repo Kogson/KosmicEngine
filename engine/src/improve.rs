@@ -202,10 +202,18 @@ struct Original {
 /// comes
 type Way<Picture = Vec<u8>> = Vec<(f64, Picture)>;
 
+fn original(wallpaper: &Wallpaper) -> Result<PathBuf> {
+    ensure!(
+        !wallpaper.is_scene(),
+        "A scene is drawn live, there is nothing to improve"
+    );
+    wallpaper.original().context("Its file is gone")
+}
+
 /// Makes the copy, or tells why there is nothing to improve.
 fn improve(job: &mut Job) -> Result<Option<String>> {
     let wallpaper = job.wallpaper()?;
-    let file = wallpaper.original().context("Its file is gone")?;
+    let file = original(&wallpaper)?;
     let folder = file.parent().context("It has no folder")?;
     let work = Folder::new(folder.join("making"))?;
     // The AI makes many GB of pictures, and disks are slow for that and wear out.
@@ -1030,6 +1038,16 @@ mod tests {
             assert_eq!(to, from + 1, "{moment:?}");
             film.times[from] + moment.part * (film.times[to] - film.times[from])
         }
+    }
+
+    #[test]
+    fn the_ai_leaves_scenes_alone() {
+        let scene = Wallpaper {
+            file: "/1/wallpaper.pkg".into(),
+            ..Wallpaper::default()
+        };
+        let why = original(&scene).unwrap_err().to_string();
+        assert_eq!(why, "A scene is drawn live, there is nothing to improve");
     }
 
     #[test]
