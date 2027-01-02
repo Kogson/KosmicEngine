@@ -3,6 +3,7 @@
 //! The wallpaper behind COSMIC's login screen, for those who ran `login-screen.sh`.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -12,7 +13,7 @@ use cosmic_config::{Config, CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CONFIG, Settings,
+    CONFIG, Look, Settings, Wallpaper,
     background::{self, Background},
 };
 
@@ -46,6 +47,17 @@ pub fn leave(mut settings: Settings, folder: &Path, state: &Path) -> io::Result<
         return Ok(());
     };
     fs::create_dir(&files)?;
+    // There is nothing there that could draw a scene, only its picture. That has its look already.
+    if wallpaper.is_scene() {
+        wallpaper = Wallpaper {
+            file: wallpaper.picture().to_string_lossy().into(),
+            moving: false,
+            look: Look::default(),
+            intro: 0.0,
+            options: BTreeMap::new(),
+            ..wallpaper
+        };
+    }
     let file = PathBuf::from(&wallpaper.file);
     let there = |file: &Path| files.join(file.file_name().unwrap_or_default());
     // The login screen has its own copy of the service. An older one only knows the picture from the file.
@@ -89,7 +101,6 @@ pub fn take_back(picture: &Path, state: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Wallpaper;
 
     #[test]
     fn leaves_the_wallpaper_and_a_clear_picture() {
@@ -159,6 +170,47 @@ mod tests {
         assert!(leave(settings, &folder, &state).is_err());
         assert_eq!(read(&state), before);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The login screen has no Steam, and its copy of the service may not know scenes.
+    #[test]
+    fn a_scene_is_only_a_picture_there() {
+        let home = std::env::temp_dir().join(format!("kosmicengine-scene-{}", std::process::id()));
+        let (folder, state) = (home.join("login"), home.join("state"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&state, "[]").unwrap();
+        for file in ["wallpaper.pkg", "picture.jpg"] {
+            fs::write(home.join(file), file).unwrap();
+        }
+        let mut scene = Wallpaper {
+            file: home.join("wallpaper.pkg").to_str().unwrap().into(),
+            moving: true,
+            intro: 5.0,
+            options: [("clock".into(), "false".into())].into(),
+            ..Wallpaper::default()
+        };
+        let left = |scene: &Wallpaper| {
+            let settings = Settings {
+                on: true,
+                list: vec![scene.clone()],
+                ..Settings::default()
+            };
+            leave(settings, &folder, &state).unwrap();
+            let config = Config::with_custom_path(CONFIG, Settings::VERSION, folder.clone());
+            let settings = Settings::get_entry(&config.unwrap()).unwrap_or_else(|(_, left)| left);
+            let files = fs::read_dir(folder.join("files")).unwrap().count();
+            let now = settings.list[0].clone();
+            (fs::read_to_string(now.picture()).unwrap(), files, now)
+        };
+        let (shows, files, now) = left(&scene);
+        assert_eq!((shows.as_str(), files), ("picture.jpg", 1));
+        assert!(!now.needs_player() && now.options.is_empty());
+        // Its look is in the picture already.
+        scene.look.hue = 0.5;
+        fs::write(scene.still().unwrap(), "green").unwrap();
+        let (shows, _, now) = left(&scene);
+        assert_eq!((shows.as_str(), now.needs_player()), ("green", false));
+        fs::remove_dir_all(home).unwrap();
     }
 
     /// It can be Steam's as well.

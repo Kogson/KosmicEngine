@@ -128,12 +128,8 @@ fn fill(new: &New, folder: &Path, id: String, places: &Places) -> Result<Wallpap
         name: name.into(),
         file: copy.to_str().ok_or("Its folder has a strange name")?.into(),
         moving,
-        color: [0.0; 3],
-        light: false,
         look,
-        disabled: false,
-        frames: None,
-        looped: String::new(),
+        ..Wallpaper::default()
     })
 }
 

@@ -3130,6 +3130,7 @@ dependencies = [
  "ron",
  "rustix 1.1.6",
  "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "wayland-backend",
  "wayland-client",

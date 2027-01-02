@@ -4,9 +4,12 @@
 
 pub mod background;
 pub mod login;
+pub mod options;
+pub mod steam;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::RangeInclusive,
     os::unix::fs::MetadataExt,
@@ -264,6 +267,12 @@ pub struct Wallpaper {
     /// How its improved copy came to its loop, in words
     #[serde(default)]
     pub looped: String,
+    /// How many seconds a scene opens, often from black, until it looks as it stays
+    #[serde(default)]
+    pub intro: f32,
+    /// What is different from the scene's own options, by their names. See [`options::Own`].
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
 }
 
 /// Whether the end of this copy goes over into its start
@@ -289,6 +298,8 @@ const COPIES: [&str; 4] = [
 ];
 
 impl Wallpaper {
+    pub const INTRO: RangeInclusive<f32> = 0.0..=30.0;
+
     /// Where its improved copy belongs, next to the original
     pub fn improved(&self) -> PathBuf {
         Path::new(&self.file).with_file_name(COPIES[0])
@@ -316,6 +327,11 @@ impl Wallpaper {
 
     pub fn is_around(&self) -> bool {
         is_around(Path::new(&self.file))
+    }
+
+    /// Whether another program draws it all the time. It has no end, and the file is no video.
+    pub fn is_scene(&self) -> bool {
+        Path::new(&self.file).extension() == Some("pkg".as_ref())
     }
 
     /// The file that was added
@@ -367,7 +383,8 @@ impl Settings {
         self.graphics = self.graphics.clamped();
         for wallpaper in &mut self.list {
             wallpaper.look = wallpaper.look.clamped();
-            if wallpaper.is_around() {
+            wallpaper.intro = within(wallpaper.intro, Wallpaper::INTRO);
+            if wallpaper.is_around() || wallpaper.is_scene() {
                 wallpaper.look.loop_fade = 0.0;
             }
         }
@@ -439,6 +456,39 @@ pub fn program() -> PathBuf {
 /// The AI that draws pictures in between. Not everyone has it.
 pub fn artist() -> PathBuf {
     folder().with_file_name("rife")
+}
+
+/// The program that draws scenes, and what it needs. Who wants scenes gets it with `scene-player.sh`.
+pub fn scenes() -> PathBuf {
+    folder().with_file_name("scenes")
+}
+
+/// What no scene can be shown without, and is not there
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Missing {
+    /// Wallpaper Engine, because scenes use its files
+    Engine,
+    /// `bwrap`, which locks scenes in
+    Lock,
+    /// The program that draws them
+    Player,
+}
+
+pub fn missing() -> Option<Missing> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    lacks(&home("HOME", ""), &path, &scenes())
+}
+
+fn lacks(home: &Path, path: &OsStr, scenes: &Path) -> Option<Missing> {
+    if steam::assets(home).is_none() {
+        Some(Missing::Engine)
+    } else if !std::env::split_paths(path).any(|folder| folder.join("bwrap").is_file()) {
+        Some(Missing::Lock)
+    } else if !scenes.join("owe-scene").is_file() {
+        Some(Missing::Player)
+    } else {
+        None
+    }
 }
 
 /// Where it puts its pictures while it works, if there is enough memory for them
@@ -542,6 +592,38 @@ mod tests {
         assert_eq!(fades.collect::<Vec<_>>(), [Look::default().loop_fade, 0.0]);
     }
 
+    #[test]
+    fn a_scene_has_no_end() {
+        let mut settings = settings(&["one", "two"]);
+        settings.list[0].file = "/a/wallpaper.pkg".into();
+        settings.list[0].intro = 99.0;
+        assert!(settings.list[0].is_scene() && !settings.list[1].is_scene());
+        let list = settings.clamped().list;
+        let scene = &list[0];
+        assert!(scene.needs_player() && !scene.is_copy());
+        assert_eq!((scene.look.loop_fade, scene.intro), (0.0, 30.0));
+        assert_eq!(scene.picture(), Path::new("/a/picture.jpg"));
+    }
+
+    #[test]
+    fn says_what_a_scene_needs() {
+        let home = std::env::temp_dir().join(format!("kosmicengine-lacks-{}", std::process::id()));
+        let (bin, scenes) = (home.join("bin"), home.join("scenes"));
+        let assets = home.join(".steam/steam/steamapps/common/wallpaper_engine/assets");
+        let path = std::env::join_paths([Path::new("/missing"), &bin]).unwrap();
+        let lacks = || lacks(&home, &path, &scenes);
+        assert_eq!(lacks(), Some(Missing::Engine));
+        std::fs::create_dir_all(assets).unwrap();
+        assert_eq!(lacks(), Some(Missing::Lock));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("bwrap"), "").unwrap();
+        assert_eq!(lacks(), Some(Missing::Player));
+        std::fs::create_dir_all(&scenes).unwrap();
+        std::fs::write(scenes.join("owe-scene"), "").unwrap();
+        assert_eq!(lacks(), None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     /// Kosmic's page can be older or newer than the service, and both read the same settings.
     #[test]
     fn reads_the_list_of_other_versions() {
@@ -552,6 +634,7 @@ mod tests {
             assert_eq!((list[0].id.as_str(), list[0].moving), ("1", true));
             assert_eq!(list[0].look, Look::default());
             assert_eq!(list[0].looped, "");
+            assert_eq!((list[0].intro, list[0].options.len()), (0.0, 0));
         }
         let old = r#"(id: "1", done: 0.5, left: None, frames: None, process: 7, problem: None, around: true)"#;
         let making: Making = ron::from_str(old).unwrap();

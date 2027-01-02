@@ -4,21 +4,13 @@
 
 use std::{
     collections::HashSet,
-    fs, iter,
+    fs,
     path::{Path, PathBuf},
 };
 
 use cosmic::widget::image::Handle;
-use serde_json::Value;
+use kosmicengine::steam;
 
-/// Where Steam can be in the home folder: installed as usual, from Flatpak or as a Snap
-const STEAM: [&str; 5] = [
-    ".steam/steam",
-    ".local/share/Steam",
-    ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-    ".var/app/com.valvesoftware.Steam/data/Steam",
-    "snap/steam/common/.local/share/Steam",
-];
 /// In each of Steam's libraries. Every wallpaper has a folder in there, with its number as the name.
 const WALLPAPERS: &str = "steamapps/workshop/content/431960";
 /// Opens the Workshop in Steam. Only the videos, because the others can't be shown.
@@ -47,8 +39,8 @@ pub struct Found {
 pub fn find(home: &Path) -> Found {
     let mut found = Found::default();
     let mut seen = HashSet::new();
-    let libraries = STEAM.iter().flat_map(|steam| libraries(&home.join(steam)));
-    let folders = libraries.flat_map(|library| fs::read_dir(library.join(WALLPAPERS)));
+    let folders = steam::libraries(home);
+    let folders = folders.flat_map(|library| fs::read_dir(library.join(WALLPAPERS)));
     for folder in folders.flatten().flatten() {
         let Ok(id) = folder.file_name().into_string() else {
             continue;
@@ -65,20 +57,9 @@ pub fn find(home: &Path) -> Found {
     found
 }
 
-/// Steam's own folder, and the ones on other drives
-fn libraries(steam: &Path) -> Vec<PathBuf> {
-    let list = fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
-    let others = list.lines().filter_map(|line| {
-        // "path"    "/media/games"
-        let mut words = line.split('"').skip(1).step_by(2);
-        (words.next() == Some("path")).then(|| words.next().map(PathBuf::from))?
-    });
-    iter::once(steam.into()).chain(others).collect()
-}
-
 /// `None` if it is nothing we know. Strangers wrote what is in there.
 fn read(folder: &Path, id: &str, found: &mut Found) -> Option<()> {
-    let about: Value = serde_json::from_slice(&fs::read(folder.join("project.json")).ok()?).ok()?;
+    let about = steam::json(&folder.join("project.json"))?;
     match about["type"].as_str()?.to_ascii_lowercase().as_str() {
         "scene" => found.scenes += 1,
         "web" => found.webs += 1,

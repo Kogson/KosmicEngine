@@ -41,5 +41,6 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "png
 ron = "0.12"
 sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
 wayland-client = { version = "0.31", optional = true }
