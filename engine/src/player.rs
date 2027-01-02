@@ -1441,6 +1441,23 @@ fn make(name: &str) -> Result<gst::Element, gst::glib::BoolError> {
     gst::ElementFactory::make(name).build()
 }
 
+/// Leaves out pictures if more than `most` come in a second.
+fn at_most(most: i32) -> Result<gst::Element> {
+    let rate = make("videorate")?;
+    rate.set_property("drop-only", true);
+    rate.set_property("max-rate", most);
+    // It ends the whole program if a picture doesn't say how long it lasts and the file has no frame rate.
+    // shortcut: slowed down, such a video gets no pictures in between. That needs the time of the next one.
+    let way_in = rate.static_pad("sink").context("There is no way in")?;
+    way_in.add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        if let Some(picture) = info.buffer_mut().filter(|one| one.duration().is_none()) {
+            picture.make_mut().set_duration(gst::ClockTime::NSECOND);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(rate)
+}
+
 fn drawing(wallpaper: &Wallpaper, graphics: &Graphics, size: (u32, u32)) -> Result<Drawing> {
     let mut chain = Vec::new();
     if !wallpaper.moving {
@@ -1449,9 +1466,7 @@ fn drawing(wallpaper: &Wallpaper, graphics: &Graphics, size: (u32, u32)) -> Resu
     }
     let mut limit = None;
     if !wallpaper.is_scene() {
-        let rate = limit.insert(make("videorate")?);
-        rate.set_property("drop-only", true);
-        rate.set_property("max-rate", in_video(most(graphics), wallpaper.look.speed));
+        let rate = limit.insert(at_most(in_video(most(graphics), wallpaper.look.speed))?);
         chain.push(rate.clone());
     }
     let upload = make("glupload")?;
@@ -1793,6 +1808,40 @@ mod tests {
         gst::log::add_log_function(gst::log::log_default);
         pipeline.set_state(gst::State::Null).unwrap();
         started.unwrap();
+    }
+
+    /// Browsers record WebM files like that.
+    #[test]
+    fn a_picture_may_not_say_how_long_it_lasts() {
+        gst::init().unwrap();
+        let caps = "video/x-raw, format=RGBA, width=1, height=1, framerate=0/1";
+        let source = gst_app::AppSrc::builder()
+            .caps(&caps.parse().unwrap())
+            .format(gst::Format::Time)
+            .build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let pipeline = gst::Pipeline::new();
+        let chain = [
+            source.clone().upcast(),
+            at_most(60).unwrap(),
+            sink.clone().upcast(),
+        ];
+        pipeline.add_many(&chain).unwrap();
+        gst::Element::link_many(&chain).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let times = [0, 33, 67, 100].map(gst::ClockTime::from_mseconds);
+        for time in times {
+            let mut picture = gst::Buffer::from_slice([0_u8; 4]);
+            picture.get_mut().unwrap().set_pts(time);
+            source.push_buffer(picture).unwrap();
+        }
+        source.end_of_stream().unwrap();
+        let seen = std::iter::from_fn(|| sink.pull_sample().ok());
+        let seen: Vec<_> = seen
+            .map(|one| one.buffer().unwrap().pts().unwrap())
+            .collect();
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert_eq!(seen, times);
     }
 
     #[test]
