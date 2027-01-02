@@ -54,6 +54,29 @@ pub struct Own {
     when: String,
 }
 
+impl Own {
+    /// What only tells something
+    pub fn is_title(&self) -> bool {
+        matches!(self.kind, Kind::Title | Kind::Note)
+    }
+
+    /// Its value with these changes
+    pub fn now<'a>(&'a self, changed: &'a BTreeMap<String, String>) -> &'a str {
+        changed.get(&self.name).unwrap_or(&self.value)
+    }
+
+    /// Whether this is the value that the scene has for it
+    pub fn is_normal(&self, value: &str) -> bool {
+        let number = |text: &str| text.parse::<f32>().ok();
+        let paint = |text: &str| color(text).map(|color| color.map(|part| (part * 255.0).round()));
+        match self.kind {
+            Kind::Slider { .. } => number(value) == number(&self.value),
+            Kind::Color => paint(value) == paint(&self.value),
+            _ => value == self.value,
+        }
+    }
+}
+
 /// All options that can be shown, in the order of their maker
 pub fn read(project: &Path, words: &HashMap<String, String>) -> Vec<Own> {
     let about = steam::json(project).unwrap_or_default();
@@ -199,12 +222,7 @@ fn label(text: &str, words: &HashMap<String, String>) -> String {
 /// Those that matter with these changes. A clock that is off needs no color.
 pub fn shown<'a>(all: &'a [Own], changed: &BTreeMap<String, String>) -> Vec<&'a Own> {
     let values: HashMap<_, _> = (all.iter())
-        .map(|own| {
-            (
-                &*own.name,
-                changed.get(&own.name).unwrap_or(&own.value).as_str(),
-            )
-        })
+        .map(|own| (&*own.name, own.now(changed)))
         .collect();
     let mut shown: Vec<_> = (all.iter())
         .filter(|own| matters(&own.when, &values).unwrap_or(true))
@@ -213,8 +231,7 @@ pub fn shown<'a>(all: &'a [Own], changed: &BTreeMap<String, String>) -> Vec<&'a 
     let mut needed = false;
     let mut keep: Vec<_> = (shown.iter().rev())
         .map(|own| {
-            let titled = matches!(own.kind, Kind::Title | Kind::Note);
-            needed |= !titled;
+            needed |= !own.is_title();
             let keep = needed;
             needed &= !own.part;
             keep
@@ -374,6 +391,36 @@ mod tests {
                 own("paint", "Paint", Kind::Color, "1 0.5 0"),
                 own("says", "Says", Kind::Text, "___"),
             ]
+        );
+    }
+
+    /// Only what differs is saved.
+    #[test]
+    fn a_value_can_be_the_normal_one_in_other_words() {
+        let all = of(
+            "normal",
+            r#"{"loud": {"max": 1, "min": 0, "order": 1, "text": "", "type": "slider", "value": 0.30000001192092896},
+            "paint": {"order": 2, "text": "", "type": "color", "value": "1 0.50196078 0"},
+            "on": {"order": 3, "text": "", "type": "bool", "value": true},
+            "says": {"order": 4, "text": "", "type": "textinput", "value": "1.0"}}"#,
+        );
+        for (which, value, normal) in [
+            (0, "0.3", true),
+            (0, "0.31", false),
+            (1, "1 0.5019608 0", true),
+            (1, "1 0.5058824 0", false),
+            (1, "blue", false),
+            (2, "true", true),
+            (2, "false", false),
+            (3, "1.0", true),
+            (3, "1", false), // letters, and no number
+        ] {
+            assert_eq!(all[which].is_normal(value), normal, "{value}");
+        }
+        let changed = BTreeMap::from([("says".to_string(), "hello".to_string())]);
+        assert_eq!(
+            (all[3].now(&changed), all[2].now(&changed)),
+            ("hello", "true")
         );
     }
 

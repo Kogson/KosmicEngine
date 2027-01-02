@@ -12,9 +12,12 @@ use cosmic::{
     },
     widget,
 };
-use kosmicengine::{Fit, Graphics, Look, Making, Missing, Settings, Wallpaper, artist};
+use kosmicengine::{
+    Fit, Graphics, Look, Making, Missing, Settings, Wallpaper, artist,
+    options::{self, Kind, Own},
+};
 
-use crate::{KINDS, MINUTES, Message, Page, login_script, steam};
+use crate::{KINDS, MINUTES, Message, Page, Scene, login_script, steam};
 
 const MINUTE_NAMES: [&str; 7] = [
     "1 minute",
@@ -42,6 +45,11 @@ impl Page {
         if let Some(search) = &self.search {
             return self.steam_page(search);
         }
+        if let Some(scene) = self.scene.as_ref().filter(|scene| scene.open)
+            && let Some(wallpaper) = self.wallpaper(&scene.id)
+        {
+            return self.own_page(scene, wallpaper);
+        }
         let space = cosmic::theme::spacing();
         widget::responsive(move |size| {
             let wide = size.width >= WIDE;
@@ -57,36 +65,98 @@ impl Page {
                         .and_then(|_| self.lacks())
                         .map(card),
                 )
+                .push_maybe(self.has_own().map(card))
                 .push_maybe(chosen.and_then(|chosen| self.improve(chosen)).map(card))
                 .push_maybe(chosen.map(|chosen| card(look(chosen, wide))))
                 .push(card(graphics(self.settings.graphics, wide)))
                 .push(widget::container(version).center_x(Length::Fill))
                 .spacing(space.space_xxs);
-            // inside, so the scrollbar is next to the options and not on top of them
-            widget::scrollable(widget::container(page).padding([0, space.space_m]))
+            widget::scrollable(around(page.into()))
                 .height(Length::Fill)
                 .into()
         })
         .into()
     }
 
-    /// What Steam downloaded for Wallpaper Engine
-    fn steam_page(&self, search: &str) -> Element<'_, Message> {
+    /// A page inside of this one. Its head stays while the rest is scrolled.
+    fn inner<'a>(
+        &'a self,
+        name: &'a str,
+        back: Message,
+        more: Element<'a, Message>,
+        page: Element<'a, Message>,
+    ) -> Element<'a, Message> {
         let space = cosmic::theme::spacing();
         let back = widget::button::text("Back")
             .leading_icon(widget::icon::from_name("go-previous-symbolic"))
-            .on_press(Message::Steam(None));
+            .on_press(back);
+        let title = widget::row::with_capacity(2)
+            .push(back)
+            .push(widget::text::heading(name))
+            .align_y(Alignment::Center)
+            .spacing(space.space_xxs);
+        // In a narrow window `more` gets a line of its own.
+        let head = widget::flex_row(vec![title.into(), more])
+            .align_items(Alignment::Center)
+            .justify_content(widget::JustifyContent::SPACE_BETWEEN)
+            .width(Length::Fill);
+        let problem = self.problem.as_ref();
+        let problem = problem.map(|text| around(widget::warning(text.as_str()).into()));
+        widget::column::with_capacity(3)
+            .push_maybe(problem)
+            .push(around(card(head.into())))
+            .push(page)
+            .spacing(space.space_xxs)
+            .into()
+    }
+
+    /// What its maker lets others change in the chosen scene
+    fn own_page<'a>(&'a self, scene: &'a Scene, wallpaper: &'a Wallpaper) -> Element<'a, Message> {
+        let changed = &wallpaper.options;
+        let normal = widget::button::text("Back to normal")
+            .on_press_maybe((!changed.is_empty()).then_some(Message::OwnNormal));
+        let page = widget::responsive(move |size| {
+            let wide = size.width >= WIDE;
+            let shown = options::shown(&scene.all, changed);
+            let column = |some: &[&'a Own]| {
+                let some = some.iter().map(|one| own(scene, one, one.now(changed)));
+                let some = widget::column::with_children(some.collect::<Vec<_>>());
+                some.width(Length::Fill).into()
+            };
+            // Titles and notes take all of the width.
+            let parts = shown.chunk_by(|one, next| !one.is_title() && !next.is_title());
+            let parts = parts.map(|part| match part {
+                [one] if one.is_title() => column(part),
+                _ => {
+                    let half = part.len().div_ceil(if wide { 2 } else { 1 });
+                    let (left, right) = part.split_at(half);
+                    beside(vec![column(left), column(right)], wide)
+                }
+            });
+            widget::scrollable(around(card(rows(parts.collect()))))
+                .height(Length::Fill)
+                .into()
+        });
+        let back = Message::Options(false);
+        self.inner(&wallpaper.name, back, normal.into(), page.into())
+    }
+
+    fn has_own(&self) -> Option<Element<'_, Message>> {
+        let all = self.scene.as_ref()?.all.iter();
+        let count = all.filter(|own| !own.is_title()).count();
+        let open = widget::button::text("Open").on_press(Message::Options(true));
+        has_own(count).map(|text| line(text, open))
+    }
+
+    /// What Steam downloaded for Wallpaper Engine
+    fn steam_page(&self, search: &str) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
         let mut field = widget::search_input("Search", search.to_owned())
             .on_input(|text| Message::Steam(Some(text)))
             .width(Length::Fixed(200.0));
         if !search.is_empty() {
             field = field.on_clear(Message::Steam(Some(String::new())));
         }
-        let title = widget::row::with_capacity(2)
-            .push(back)
-            .push(widget::text::heading("From Steam"))
-            .align_y(Alignment::Center)
-            .spacing(space.space_xxs);
         let kinds = (self.has_both_kinds())
             .then(|| widget::dropdown(&KINDS[..], Some(self.kind), Message::Kind));
         let find = widget::row::with_capacity(2)
@@ -94,11 +164,6 @@ impl Page {
             .push(field)
             .align_y(Alignment::Center)
             .spacing(space.space_xxs);
-        // In a narrow window these two get a line of their own.
-        let head = widget::flex_row(vec![title.into(), find.into()])
-            .align_items(Alignment::Center)
-            .justify_content(widget::JustifyContent::SPACE_BETWEEN)
-            .width(Length::Fill);
         let tiles: Vec<_> = self.named(search).map(|item| self.tile(item)).collect();
         let tiles: Element<_> = if !tiles.is_empty() {
             widget::flex_row(tiles)
@@ -124,15 +189,9 @@ impl Page {
             .push(card(tiles))
             .push(end)
             .spacing(space.space_xxs);
-        let around = |what| widget::container::<Message, _, _>(what).padding([0, space.space_m]);
-        widget::column::with_capacity(3)
-            .push_maybe(
-                (self.problem.as_ref()).map(|text| around(widget::warning(text.as_str()).into())),
-            )
-            .push(around(card(head.into())))
-            .push(widget::scrollable(around(page.into())).height(Length::Fill))
-            .spacing(space.space_xxs)
-            .into()
+        let page = widget::scrollable(around(page.into())).height(Length::Fill);
+        let back = Message::Steam(None);
+        self.inner("From Steam", back, find.into(), page.into())
     }
 
     /// What no scene can be shown without, and how to get it
@@ -420,6 +479,85 @@ fn cant_be_shown(webs: usize) -> Option<String> {
     }
 }
 
+fn has_own(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("This scene has 1 option of its own".into()),
+        _ => Some(format!("This scene has {count} options of its own")),
+    }
+}
+
+/// As many places as the steps of its slider have
+fn exact(number: f32, step: f32) -> String {
+    if number.abs() >= 1e5 {
+        return format!("{number:.0}"); // an `f32` has no more
+    }
+    let whole = |places: &usize| {
+        let step = f64::from(step) * 10_f64.powi(*places as i32);
+        (step - step.round()).abs() < 0.001 && step > 0.5
+    };
+    let places = (0..4).find(whole).unwrap_or(4);
+    format!("{number:.places$}")
+}
+
+/// One of a scene's own options. Strangers wrote its label, and that can take more than one line.
+fn own<'a>(scene: &'a Scene, own: &'a Own, value: &'a str) -> Element<'a, Message> {
+    let wider = Length::FillPortion(5); // than the label
+    let name = own.name.clone();
+    let change = move |value| Message::Own(name.clone(), value);
+    let control: Element<_> = match &own.kind {
+        Kind::Title => return widget::text::heading(&own.label).into(),
+        Kind::Note => return widget::text::caption(&own.label).into(),
+        Kind::Switch => widget::toggler(value == "true")
+            .on_toggle(move |on| change(on.to_string()))
+            .into(),
+        Kind::Slider { range, step } => {
+            let step = *step;
+            let number = value.parse().unwrap_or(*range.start());
+            let slider = widget::slider(range.clone(), number, move |number| {
+                change(exact(number, step))
+            });
+            let number = widget::text::body(exact(number, step))
+                .align_x(Alignment::End)
+                .width(Length::Fixed(64.0));
+            let both = widget::row::with_capacity(2)
+                .push(slider.step(step))
+                .push(number);
+            both.align_y(Alignment::Center).width(wider).into()
+        }
+        Kind::Choice(choices) => {
+            let (names, values): (Vec<_>, Vec<_>) = choices.iter().cloned().unzip();
+            let chosen = values.iter().position(|one| one == value);
+            let choose = move |which: usize| change(values[which].clone());
+            widget::dropdown(names, chosen, choose).width(wider).into()
+        }
+        Kind::Color => {
+            let Some(picker) = scene.pickers.get(&own.name) else {
+                return widget::Space::new().into(); // it comes with the options
+            };
+            let (name, open) = (own.name.clone(), scene.picker.as_ref() == Some(&own.name));
+            let change = move |change| Message::Color(name.clone(), change);
+            let show = |open: bool| Message::ShowPicker(open.then(|| own.name.clone()));
+            let numbers = picker.numbers(change.clone());
+            picker.swatch(22.0, open, show, change, Some(numbers.into()))
+        }
+        Kind::Text => widget::text_input("", value)
+            .on_input(change)
+            .width(wider)
+            .into(),
+    };
+    let both = widget::row::with_capacity(2)
+        .push(widget::text::body(&own.label).width(Length::FillPortion(4)))
+        .push(control)
+        .align_y(Alignment::Center)
+        .spacing(cosmic::theme::spacing().space_xxs);
+    widget::row::with_capacity(2)
+        .push(widget::Space::new().height(ROW)) // or more
+        .push(both)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// The options of one wallpaper
 fn look(wallpaper: &Wallpaper, wide: bool) -> Element<'_, Message> {
     let look = wallpaper.look;
@@ -699,6 +837,12 @@ fn group<'a>(name: &'static str, mut options: Vec<Element<'a, Message>>) -> Elem
         .into()
 }
 
+/// With room for a scrollbar next to it, or in line with what has one
+fn around(what: Element<'_, Message>) -> Element<'_, Message> {
+    let space = cosmic::theme::spacing();
+    widget::container(what).padding([0, space.space_m]).into()
+}
+
 /// Around options that belong to the same thing
 fn card(options: Element<'_, Message>) -> Element<'_, Message> {
     let space = cosmic::theme::spacing();
@@ -779,6 +923,29 @@ mod tests {
         assert_eq!(cant_be_shown(0), None);
         assert_eq!(cant_be_shown(1).unwrap(), "1 web wallpaper can't be shown");
         assert_eq!(cant_be_shown(2).unwrap(), "2 web wallpapers can't be shown");
+    }
+
+    #[test]
+    fn says_how_many_options_a_scene_has() {
+        assert_eq!(has_own(0), None);
+        assert_eq!(has_own(1).unwrap(), "This scene has 1 option of its own");
+        assert_eq!(has_own(68).unwrap(), "This scene has 68 options of its own");
+    }
+
+    #[test]
+    fn numbers_are_as_exact_as_their_steps() {
+        for (number, step, text) in [
+            (91.0, 1.0, "91"),
+            (0.7, 0.1, "0.7"),
+            (1.0, 0.25, "1.00"),
+            (0.579, 0.001, "0.579"),
+            (-0.5, 0.05, "-0.50"),
+            (99999.5, 0.1, "99999.5"),
+            (15e6, 0.001, "15000000"), // no such number has places, and it has to fit
+            (0.5, 1e-7, "0.5000"),
+        ] {
+            assert_eq!(exact(number, step), text);
+        }
     }
 
     #[test]

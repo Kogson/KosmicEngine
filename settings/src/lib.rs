@@ -3,11 +3,13 @@
 //! The page for the wallpapers, in a window of its own and in Kosmic. The service `kosmicengine` shows them and follows
 //! every change right away.
 
+mod color;
 mod menu;
+mod picture;
 mod steam;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs, io,
     os::unix::fs::PermissionsExt,
@@ -25,7 +27,11 @@ use cosmic::{
     iced::Subscription,
     widget::image::Handle,
 };
-use kosmicengine::{CONFIG, Graphics, Look, Making, Missing, Settings, Wallpaper, login, workshop};
+use kosmicengine::{
+    CONFIG, Graphics, Look, Making, Missing, Settings, Wallpaper, login,
+    options::{self, Kind, Own},
+    workshop,
+};
 
 pub const APP_ID: &str = CONFIG;
 
@@ -262,6 +268,16 @@ async fn look_into_steam() -> Message {
     Message::Found(found, missing)
 }
 
+/// What the maker of this scene lets others change
+fn read_options(scene: &Path) -> Vec<Own> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let words = kosmicengine::steam::assets(&home).map(|assets| options::words(&assets));
+    options::read(
+        &scene.with_file_name("project.json"),
+        &words.unwrap_or_default(),
+    )
+}
+
 /// Gets the program that draws scenes.
 fn get_player(places: &Places) -> Result<(), String> {
     ask(&places.program.with_file_name("scene-player.sh"), &[]).map(drop)
@@ -361,6 +377,17 @@ pub enum Message {
     Look(Look),
     /// All of them get the look of the chosen one.
     LookForAll,
+    /// What its maker lets others change in this scene
+    Scene(String, Vec<Own>),
+    /// Opens the page with that, or goes back.
+    Options(bool),
+    /// This one of them has this value now.
+    Own(String, String),
+    /// All of them are as their maker wanted them.
+    OwnNormal,
+    /// Where a color is picked
+    ShowPicker(Option<String>),
+    Color(String, color::Change),
     Graphics(Graphics),
     Save,
     Saved(Result<(), String>),
@@ -376,6 +403,48 @@ pub enum Message {
     /// The settings on the disk did, which the service changes too.
     Changed,
     Problem(String),
+}
+
+/// The chosen wallpaper if it is a scene, and what its maker lets others change
+struct Scene {
+    id: String,
+    all: Vec<Own>,
+    /// For the colors among them
+    pickers: HashMap<String, color::Picker>,
+    /// The one that is open
+    picker: Option<String>,
+    /// Whether the page with them is
+    open: bool,
+}
+
+impl Scene {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            all: Vec::new(),
+            pickers: HashMap::new(),
+            picker: None,
+            open: false,
+        }
+    }
+
+    fn take(&mut self, all: Vec<Own>) {
+        let colors = all.iter().filter(|own| own.kind == Kind::Color);
+        let picker = || color::Picker::new([1.0; 3]); // `follow` comes next
+        self.pickers = (colors.map(|own| (own.name.clone(), picker()))).collect();
+        self.all = all;
+    }
+
+    /// Lets the color fields show what is chosen.
+    fn follow(&mut self, options: &BTreeMap<String, String>) {
+        for own in &self.all {
+            if let Some(picker) = self.pickers.get_mut(&own.name)
+                && let Some(color) = options::color(own.now(options))
+            {
+                picker.follow(color);
+            }
+        }
+    }
 }
 
 pub struct Page {
@@ -395,6 +464,7 @@ pub struct Page {
     getting: bool,
     /// See `KINDS`.
     kind: usize,
+    scene: Option<Scene>,
     /// What to look for on the page with the wallpapers from Steam, while that is open
     search: Option<String>,
     /// The pictures on that page, by their numbers. `None` while one is made, or if there is none.
@@ -440,6 +510,7 @@ impl Page {
             missing: None,
             getting: false,
             kind: 0,
+            scene: None,
             search: None,
             previews: HashMap::new(),
             changed: Vec::new(),
@@ -527,6 +598,7 @@ impl Page {
             let mine = old.list.iter().find(|mine| mine.id == wallpaper.id);
             if let Some(mine) = mine.filter(|mine| self.changed.contains(&mine.id)) {
                 wallpaper.look = mine.look;
+                wallpaper.options.clone_from(&mine.options);
             }
         }
         if self.graphics_changed {
@@ -550,14 +622,13 @@ impl Page {
         let changed = std::mem::take(&mut self.changed);
         if !changed.is_empty() {
             let mine = self.settings.list.iter();
-            let looks: Vec<_> = mine
-                .filter(|wallpaper| changed.contains(&wallpaper.id))
-                .map(|wallpaper| (wallpaper.id.clone(), wallpaper.look))
-                .collect();
+            let mine = mine.filter(|wallpaper| changed.contains(&wallpaper.id));
+            let mine: Vec<_> = mine.cloned().collect();
             self.change_list(move |list| {
                 for wallpaper in list {
-                    if let Some((_, look)) = looks.iter().find(|(id, _)| *id == wallpaper.id) {
-                        wallpaper.look = *look;
+                    if let Some(mine) = mine.iter().find(|mine| mine.id == wallpaper.id) {
+                        wallpaper.look = mine.look;
+                        wallpaper.options.clone_from(&mine.options);
                     }
                 }
             });
@@ -589,6 +660,43 @@ impl Page {
             }
         }
         self.save_soon()
+    }
+
+    /// Changes the options of the scene that they are read from.
+    fn change_options(
+        &mut self,
+        change: impl FnOnce(&[Own], &mut BTreeMap<String, String>),
+    ) -> Task<Message> {
+        let Some(scene) = &self.scene else {
+            return Task::none();
+        };
+        let mut list = self.settings.list.iter_mut();
+        if let Some(wallpaper) = list.find(|wallpaper| wallpaper.id == scene.id) {
+            change(&scene.all, &mut wallpaper.options);
+            self.changed.push(wallpaper.id.clone());
+        }
+        self.save_soon()
+    }
+
+    /// Another wallpaper may be the chosen one now, and the colors may be others.
+    fn look_at_scene(&mut self) -> Task<Message> {
+        let chosen = self.chosen().filter(|chosen| chosen.is_scene());
+        let Some(Wallpaper {
+            id, file, options, ..
+        }) = chosen.cloned()
+        else {
+            self.scene = None;
+            return Task::none();
+        };
+        if let Some(scene) = self.scene.as_mut().filter(|scene| scene.id == id) {
+            scene.follow(&options);
+            return Task::none();
+        }
+        self.scene = Some(Scene::new(id.clone()));
+        beside(
+            move |_| Ok(read_options(file.as_ref())),
+            |own| Message::Scene(id, own.unwrap_or_default()),
+        )
     }
 
     fn add_next(&self) -> Task<Message> {
@@ -660,7 +768,7 @@ impl Page {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.act_on(message);
+        let task = Task::batch([self.act_on(message), self.look_at_scene()]);
         let Some(config) =
             (self.config.clone()).filter(|_| !self.saving && !self.unsaved.is_empty())
         else {
@@ -740,6 +848,41 @@ impl Page {
             Message::LookForAll => {
                 if let Some(look) = self.chosen().map(|chosen| chosen.look) {
                     return self.change_looks(|wallpaper| Some(look.for_video(&wallpaper.look)));
+                }
+            }
+            Message::Scene(id, all) => {
+                if let Some(scene) = self.scene.as_mut().filter(|scene| scene.id == id) {
+                    scene.take(all);
+                }
+            }
+            Message::Options(open) => {
+                if let Some(scene) = &mut self.scene {
+                    (scene.open, scene.picker) = (open, None);
+                }
+            }
+            Message::Own(name, value) => {
+                return self.change_options(|all, options| {
+                    let Some(own) = all.iter().find(|own| own.name == name) else {
+                        return;
+                    };
+                    if own.is_normal(&value) {
+                        options.remove(&name);
+                    } else {
+                        options.insert(name, value);
+                    }
+                });
+            }
+            Message::OwnNormal => return self.change_options(|_, options| options.clear()),
+            Message::ShowPicker(name) => {
+                if let Some(scene) = &mut self.scene {
+                    scene.picker = name;
+                }
+            }
+            Message::Color(name, change) => {
+                let pickers = self.scene.as_mut().map(|scene| &mut scene.pickers);
+                if let Some(picker) = pickers.and_then(|pickers| pickers.get_mut(&name)) {
+                    let [red, green, blue] = picker.update(change);
+                    return self.act_on(Message::Own(name, format!("{red} {green} {blue}")));
                 }
             }
             Message::Graphics(graphics) => {
@@ -1540,6 +1683,146 @@ mod tests {
         assert!(!current.exists());
         page.act(Message::GotPlayer(Ok(())));
         assert!(current.exists());
+    }
+
+    /// What its maker lets others change
+    fn own() -> Vec<Own> {
+        let file =
+            std::env::temp_dir().join(format!("kosmic-page-own-{:?}.json", thread::current().id()));
+        let about = r#"{"general": {"properties": {
+            "clock": {"order": 1, "text": "Clock", "type": "bool", "value": false},
+            "size": {"condition": "clock.value == true", "max": 1, "min": 0, "order": 2, "step": 0.1, "text": "Size", "type": "slider", "value": 0.5},
+            "paint": {"order": 3, "text": "Paint", "type": "color", "value": "1 0 0"}}}}"#;
+        fs::write(&file, about).unwrap();
+        let own = options::read(&file, &HashMap::new());
+        fs::remove_file(file).unwrap();
+        own
+    }
+
+    /// A page where a scene with these is shown, and another one in the list
+    fn with_options(test: &Test) -> Page {
+        let mut page = window(&test.0);
+        for id in ["rain", "other"] {
+            let mut scene = with_files(test, id, &["wallpaper.pkg"]);
+            scene.moving = true;
+            page.act(Message::Added(Ok(scene)));
+        }
+        page.act(Message::Scene("rain".into(), own()));
+        page
+    }
+
+    /// What is different in this scene, on the disk
+    fn saved(test: &Test, id: &str) -> Vec<(String, String)> {
+        let page = window(&test.0);
+        page.wallpaper(id)
+            .unwrap()
+            .options
+            .clone()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn options_of_a_scene_are_saved_if_they_differ() {
+        let test = Test::new("own", "");
+        let mut page = with_options(&test);
+        let change = |name: &str, value: &str| Message::Own(name.into(), value.into());
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        page.act(change("clock", "true"));
+        page.act(change("size", "0.7"));
+        assert!(page.save_pending && saved(&test, "rain").is_empty()); // in a moment
+        page.act(Message::Save);
+        assert_eq!(
+            saved(&test, "rain"),
+            [pair("clock", "true"), pair("size", "0.7")]
+        );
+        assert!(saved(&test, "other").is_empty());
+        page.act(change("size", "0.50"));
+        page.act(change("nobody", "1")); // has no such thing
+        page.act(Message::Save);
+        assert_eq!(saved(&test, "rain"), [pair("clock", "true")]);
+        page.act(Message::OwnNormal);
+        page.act(Message::Save);
+        assert!(saved(&test, "rain").is_empty());
+    }
+
+    #[test]
+    fn a_look_and_options_change_together() {
+        let test = Test::new("own-look", "");
+        let mut page = with_options(&test);
+        let gray = Look {
+            saturation: 0.0,
+            ..Look::default()
+        };
+        page.act(Message::Own("clock".into(), "true".into()));
+        page.act(Message::Look(gray));
+        page.act(Message::Changed); // from someone else, before this is saved
+        page.act(Message::Save);
+        assert_eq!(saved(&test, "rain").len(), 1);
+        assert_eq!(window(&test.0).settings.list[0].look, gray);
+    }
+
+    #[test]
+    fn what_matters_now_can_be_changed() {
+        let test = Test::new("own-shown", "");
+        let mut page = with_options(&test);
+        let names = |page: &Page| {
+            let scene = page.scene.as_ref().unwrap();
+            let shown = options::shown(&scene.all, &page.chosen().unwrap().options);
+            shown
+                .into_iter()
+                .map(|own| own.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&page), ["clock", "paint"]);
+        page.act(Message::Own("clock".into(), "true".into()));
+        assert_eq!(names(&page), ["clock", "size", "paint"]);
+    }
+
+    #[test]
+    fn a_picked_color_is_an_option() {
+        let test = Test::new("own-color", "");
+        let mut page = with_options(&test);
+        let typed = |which, text: &str| {
+            Message::Color("paint".into(), color::Change::Typed(which, text.into()))
+        };
+        page.act(Message::ShowPicker(Some("paint".into())));
+        page.act(typed(2, "51"));
+        page.act(Message::Save);
+        assert_eq!(
+            saved(&test, "rain"),
+            [("paint".to_string(), "1 0 0.2".to_string())]
+        );
+        page.act(typed(2, "0"));
+        page.act(Message::Save);
+        assert!(saved(&test, "rain").is_empty());
+    }
+
+    #[test]
+    fn options_belong_to_the_scene_that_is_chosen() {
+        let test = Test::new("own-other", "");
+        let mut page = with_options(&test);
+        let open = |page: &Page| page.scene.as_ref().is_some_and(|scene| scene.open);
+        page.act(Message::Options(true));
+        assert!(open(&page));
+        page.act(Message::Options(false));
+        assert!(!open(&page));
+        page.act(Message::Options(true));
+        // The timer went on.
+        page.act(Message::Show("other".into()));
+        assert!(!open(&page) && page.scene.as_ref().unwrap().id == "other");
+        // What was read for the first one comes too late.
+        page.act(Message::Scene("rain".into(), own()));
+        assert!(page.scene.as_ref().unwrap().all.is_empty());
+        page.act(Message::Own("clock".into(), "true".into()));
+        page.act(Message::Save);
+        assert!(saved(&test, "rain").is_empty() && saved(&test, "other").is_empty());
+        page.act(Message::Remove("other".into()));
+        page.act(Message::Remove("rain".into()));
+        assert!(page.scene.is_none());
+        page.act(Message::Own("clock".into(), "true".into())); // from a page that is just closing
+        page.act(Message::OwnNormal);
+        assert!(ids(&page).is_empty());
     }
 
     #[test]
