@@ -10,6 +10,7 @@ pub mod steam;
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
+    fmt,
     hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::RangeInclusive,
     os::unix::fs::MetadataExt,
@@ -472,6 +473,16 @@ pub enum Missing {
     Lock,
     /// The program that draws them
     Player,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Engine => "Install Wallpaper Engine in Steam, scenes need its files",
+            Self::Lock => "Install bubblewrap, it locks scenes in",
+            Self::Player => "Scenes need a player",
+        })
+    }
 }
 
 pub fn missing() -> Option<Missing> {

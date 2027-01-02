@@ -48,6 +48,14 @@ pub struct Picture {
     pub size: u64,
 }
 
+/// How large the scene was made, and how large it can get at most
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Canvas {
+    pub revision: u64,
+    pub size: (u32, u32),
+    pub most: (u32, u32),
+}
+
 /// What it says
 #[derive(Debug)]
 pub enum Said {
@@ -57,12 +65,7 @@ pub enum Said {
     Timeline(OwnedFd),
     /// It can draw in these.
     Formats(Vec<Format>),
-    /// How large the scene was made, and how large it can get at most
-    Canvas {
-        revision: u64,
-        size: (u32, u32),
-        most: (u32, u32),
-    },
+    Canvas(Canvas),
     /// What it wants to hear about: `audio`, `pointer`
     Wants {
         revision: u64,
@@ -82,6 +85,7 @@ pub enum Said {
 }
 
 /// What we say
+#[allow(dead_code)] // until it hears of changes, the mouse and music
 pub enum Say<'a> {
     /// The first one. `own` are the scene's own options as JSON.
     Init {
@@ -237,11 +241,11 @@ fn understand(code: u16, body: &[u8], files: Vec<OwnedFd>) -> Result<Said> {
         11 => {
             let about = body.only_field()?;
             let number = |name| about(name)?.number();
-            Said::Canvas {
+            Said::Canvas(Canvas {
                 revision: about(1)?.long()?,
                 size: (number(2)?.max(1), number(3)?.max(1)),
                 most: (number(7)?.max(1), number(8)?.max(1)),
-            }
+            })
         }
         12 => {
             let about = body.only_field()?;
@@ -532,15 +536,15 @@ mod tests {
     fn understands_the_player() {
         let text = |text: &str| format!("{:?}", heard(1, &hex(text), &[]).unwrap());
         assert_eq!(text(READY), "Ready(226, 128)");
-        let Said::Canvas {
-            revision,
-            size,
-            most,
-        } = heard(11, &hex(CANVAS), &[]).unwrap()
-        else {
+        let Said::Canvas(canvas) = heard(11, &hex(CANVAS), &[]).unwrap() else {
             panic!("no canvas");
         };
-        assert_eq!((revision, size, most), (1, (3840, 2160), (7680, 4320)));
+        let real = Canvas {
+            revision: 1,
+            size: (3840, 2160),
+            most: (7680, 4320),
+        };
+        assert_eq!(canvas, real);
         let Said::Wants { revision, kinds } = heard(10, &hex(WANTS), &[]).unwrap() else {
             panic!("no wishes");
         };

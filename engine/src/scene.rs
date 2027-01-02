@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Shows scenes of Wallpaper Engine. A program by waywallen draws them, next to ours and as it comes. Strangers made the
+//! scene, with programs for the graphics card and scripts in it, so the player is locked in: it gets the graphics card, this
+//! one scene, and a socket to talk with us. Its pictures stay on the graphics card all the way.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File},
+    io::{self, Read},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStderr, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Error, Result, anyhow, bail, ensure};
+use gst::{glib::WeakRef, prelude::*};
+use gst_allocators::prelude::*;
+use gst_app::AppSrc;
+use gst_video::{VideoFormat, VideoFrameFlags, VideoMeta};
+use kosmicengine::{scenes, steam};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde_json::{Map, Value};
+
+use crate::talk::{self, Canvas, Format, Said, Say};
+
+/// Whoever doesn't listen or draw for so long is broken.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// So many newer pictures have to be there before one is given back. Until then it may still be drawn.
+const KEPT: usize = 2;
+/// Bytes of its log. The reason is at the end.
+const LOG: usize = 4096;
+/// What the player calls the speed, in percent
+const SPEED: &str = "waywallen.playback_speed";
+
+/// How someone wants to see it
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wish {
+    /// The pixels that it has to cover
+    pub size: (u32, u32),
+    /// Pictures a second
+    pub rate: u32,
+    pub speed: f32,
+    /// What is different from its own options
+    pub options: BTreeMap<String, String>,
+}
+
+/// A scene on one screen. Its player ends with it.
+pub struct Scene {
+    player: Child,
+    state: Arc<Mutex<State>>,
+    /// Both go to the thread that talks with the player.
+    start: Mutex<Option<(Door, Log)>>,
+}
+
+impl Scene {
+    /// Starts the player. The thread that does it has to stay, because the player ends with it.
+    pub fn new(file: &Path, wish: Wish) -> Result<Self> {
+        if let Some(missing) = kosmicengine::missing() {
+            bail!("{missing}");
+        }
+        let assets = steam::assets(&std::env::home_dir().unwrap_or_default());
+        let assets = assets.context("Its shared files are gone")?;
+        Self::start(&scenes(), &assets, &std::path::absolute(file)?, wish)
+    }
+
+    fn start(player: &Path, assets: &Path, file: &Path, wish: Wish) -> Result<Self> {
+        let door = Door::new()?;
+        let mut player = lock(player, assets, file, &door.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("The scene can't be locked in")?;
+        let from = player.stderr.take().context("It has no log")?;
+        let log = Log {
+            from,
+            end: Vec::new(),
+        };
+        Ok(Self {
+            player,
+            state: Arc::new(Mutex::new(State::new(wish))),
+            start: Mutex::new(Some((door, log))),
+        })
+    }
+
+    /// The start of a film. All pictures go there from now on, the last one at once.
+    pub fn feed(&self) -> AppSrc {
+        let film = AppSrc::builder()
+            .format(gst::Format::Time)
+            .max_buffers(1)
+            .leaky_type(gst_app::AppLeakyType::Downstream)
+            .build();
+        let mut state = self.state.lock().unwrap();
+        if let Some(picture) = &state.picture {
+            let _ = film.push_sample(picture);
+        }
+        state.films.push(film.downgrade());
+        film
+    }
+
+    /// Starts to talk with the player. The film has to be READY: then it knows what it can show, and hears of problems.
+    pub fn begin(&self) {
+        let Some((door, mut log)) = self.start.lock().unwrap().take() else {
+            return;
+        };
+        let state = self.state.clone();
+        thread::spawn(move || {
+            let Err(err) = listen(&state, door, &mut log);
+            for film in state.lock().unwrap().films() {
+                gst::element_error!(film, gst::ResourceError::Read, ("{err:#}"));
+            }
+        });
+    }
+
+    /// How long ago its first picture came
+    pub fn running(&self) -> Option<Duration> {
+        let first = self.state.lock().unwrap().first;
+        first.map(|first| first.elapsed())
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let _ = self.player.kill();
+        let _ = self.player.wait();
+    }
+}
+
+/// What everyone who wants something from the player shares
+struct State {
+    wish: Wish,
+    /// Once it is there
+    player: Option<UnixStream>,
+    canvas: Option<Canvas>,
+    /// Those that both know. If the first one doesn't work, it is the turn of the next one.
+    formats: VecDeque<Format>,
+    /// How often we asked for a size
+    asked: u64,
+    /// There are two while one fades to the other.
+    films: Vec<WeakRef<AppSrc>>,
+    picture: Option<gst::Sample>,
+    /// When the first picture came
+    first: Option<Instant>,
+}
+
+impl State {
+    fn new(wish: Wish) -> Self {
+        Self {
+            wish,
+            player: None,
+            canvas: None,
+            formats: VecDeque::new(),
+            asked: 0,
+            films: Vec::new(),
+            picture: None,
+            first: None,
+        }
+    }
+
+    fn films(&self) -> Vec<AppSrc> {
+        self.films.iter().filter_map(WeakRef::upgrade).collect()
+    }
+
+    /// The first words
+    fn greet(&mut self, player: UnixStream) {
+        let wish = &self.wish;
+        let options = wish.options.iter();
+        let options = options.map(|(name, value)| (name.clone(), Value::from(value.as_str())));
+        let mut own: Map<_, _> = options.collect();
+        own.insert(SPEED.into(), percent(wish.speed).into());
+        let own = Value::Object(own).to_string();
+        let rate = wish.rate.to_string();
+        self.player = Some(player);
+        self.say(&Say::Init {
+            settings: &[
+                ("fps", &rate),
+                ("resolution", "-2"), // we ask for it
+                ("volume", "0"),
+                ("enable_audio", "false"),
+            ],
+            own: &own,
+        });
+    }
+
+    /// A player that doesn't listen is broken. Without its socket the one who talks with it notices that too.
+    fn say(&self, what: &Say) {
+        if let Some(player) = &self.player
+            && let Err(err) = talk::say(player, what)
+        {
+            eprintln!("The scene's player does not listen: {err:#}");
+            let _ = player.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Asks for pictures that are as large as the screen, as soon as it is known what there can be.
+    fn ask(&mut self) {
+        if let (Some(canvas), Some(format)) = (self.canvas, self.formats.front()) {
+            self.asked += 1;
+            self.say(&Say::Size {
+                revision: self.asked,
+                canvas: canvas.revision,
+                size: talk::cover(canvas.size, self.wish.size, canvas.most),
+                format: *format,
+            });
+        }
+    }
+
+    fn show(&mut self, picture: gst::Sample) {
+        self.first.get_or_insert_with(Instant::now);
+        self.films.retain(|film| {
+            let film = film.upgrade();
+            let _ = film.as_ref().map(|film| film.push_sample(&picture)); // it may end just now
+            film.is_some()
+        });
+        self.picture = Some(picture);
+    }
+}
+
+/// The pictures that the player draws into, and how to show them
+struct Album {
+    caps: gst::Caps,
+    size: (u32, u32),
+    /// Each with the start of its first line, and how far it is to the next one
+    pictures: Vec<(gst::Memory, usize, i32)>,
+}
+
+impl Album {
+    fn new(all: talk::Pictures) -> Result<Self> {
+        let maker = gst_allocators::DmaBufAllocator::new();
+        let pictures = all.each.into_iter().map(|one| {
+            // SAFETY: the file is its own and as large as that. `listen` looked.
+            let memory = unsafe { maker.alloc_dmabuf(one.file, usize::try_from(one.size)?) }?;
+            Ok((memory, one.offset as usize, i32::try_from(one.stride)?))
+        });
+        Ok(Self {
+            caps: caps(all.format, all.size),
+            size: all.size,
+            pictures: pictures.collect::<Result<_>>()?,
+        })
+    }
+
+    fn take(&self, which: usize, time: Duration) -> Result<gst::Sample> {
+        let picture = self
+            .pictures
+            .get(which)
+            .context("There is no such picture")?;
+        let (memory, offset, stride) = picture;
+        let mut buffer = gst::Buffer::new();
+        let new = buffer.get_mut().context("It is new")?;
+        new.append_memory(memory.clone());
+        VideoMeta::add_full(
+            new,
+            VideoFrameFlags::empty(),
+            VideoFormat::DmaDrm,
+            self.size.0,
+            self.size.1,
+            &[*offset],
+            &[*stride],
+        )?;
+        new.set_pts(gst::ClockTime::try_from(time)?);
+        Ok(gst::Sample::builder()
+            .buffer(&buffer)
+            .caps(&self.caps)
+            .build())
+    }
+}
+
+/// Talks with the player until something is wrong.
+fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::convert::Infallible> {
+    log.wait(&door.socket)?;
+    let (player, _) = door.socket.accept()?;
+    drop(door);
+    player.set_write_timeout(Some(PATIENCE))?;
+    state.lock().unwrap().greet(player.try_clone()?);
+
+    let start = Instant::now();
+    let (mut card, mut timeline, mut album) = (None, None, None);
+    let mut shown = VecDeque::new();
+    loop {
+        log.wait(&player)?;
+        let said = talk::listen(&player).map_err(|err| log.rest().unwrap_or(err))?;
+        match said {
+            Said::Ready(major, minor) => card = Some(open(major, minor)?),
+            Said::Timeline(list) => {
+                let card = card.take().context("Its graphics card is not known")?;
+                timeline = Some(Timeline::new(card, &list)?);
+            }
+            Said::Formats(theirs) => {
+                let films = state.lock().unwrap().films();
+                let pad = films.first().and_then(|film| film.static_pad("src"));
+                let ours = pad.context("Nobody wants to see it")?.peer_query_caps(None);
+                let mut state = state.lock().unwrap();
+                state.formats = both(&theirs, &ours).into();
+                let some = !state.formats.is_empty();
+                ensure!(
+                    some,
+                    "This graphics card can't show what the scene's player draws"
+                );
+                state.ask();
+            }
+            Said::Canvas(canvas) => {
+                let mut state = state.lock().unwrap();
+                state.canvas = Some(canvas);
+                state.ask();
+                state.say(&Say::Play);
+            }
+            Said::Wants { revision, kinds } => {
+                let kinds = &kinds;
+                state.lock().unwrap().say(&Say::Heard { revision, kinds });
+            }
+            Said::Pictures(all) => {
+                let asked = state.lock().unwrap().formats.front() == Some(&all.format);
+                ensure!(asked, "The scene's player draws something else");
+                // All of the old ones are free then: it draws into the new ones.
+                if let (Some(timeline), Some(last)) = (&timeline, shown.back()) {
+                    timeline.give_back(*last)?;
+                }
+                shown.clear();
+                album = Some(Album::new(all)?);
+            }
+            Said::New {
+                which,
+                point,
+                fence,
+            } => {
+                let (Some(timeline), Some(album)) = (&timeline, &album) else {
+                    bail!("The scene's player has no pictures yet");
+                };
+                // Until the graphics card has drawn it
+                until(&mut [PollFd::new(&fence, PollFlags::IN)], Some(PATIENCE))?;
+                let picture = album.take(which, start.elapsed())?;
+                state.lock().unwrap().show(picture);
+                shown.push_back(point);
+                if shown.len() > KEPT {
+                    timeline.give_back(shown.pop_front().context("It was there")?)?;
+                }
+            }
+            Said::Refused(why) => {
+                let mut state = state.lock().unwrap();
+                if state.picture.is_some() {
+                    eprintln!("The scene stays as large as it was: {why}");
+                } else {
+                    state.formats.pop_front();
+                    ensure!(!state.formats.is_empty(), "The scene can't be drawn: {why}");
+                    state.ask();
+                }
+            }
+            Said::No(why) => bail!("The scene can't be drawn: {why}"),
+            Said::Other => {}
+        }
+    }
+}
+
+/// The socket that the player gets. Only one comes in, then it is gone.
+struct Door {
+    socket: UnixListener,
+    path: PathBuf,
+}
+
+impl Door {
+    fn new() -> Result<Self> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::var_os("XDG_RUNTIME_DIR").context("There is no session")?;
+        let name = format!("kosmicengine-scene-{}-{count}", std::process::id());
+        let path = Path::new(&folder).join(name);
+        let _ = fs::remove_file(&path); // from someone who had our number before
+        let socket = UnixListener::bind(&path).context("There is no room for its socket")?;
+        Ok(Self { socket, path })
+    }
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// What the player writes to its terminal. If nobody read that, it would wait at some point.
+struct Log {
+    from: ChildStderr,
+    end: Vec<u8>,
+}
+
+impl Log {
+    /// Tells whether the player still runs.
+    fn read(&mut self) -> bool {
+        let mut new = [0; LOG];
+        let Ok(count @ 1..) = self.from.read(&mut new) else {
+            return false;
+        };
+        self.end.extend(&new[..count]);
+        self.end.drain(..self.end.len().saturating_sub(LOG));
+        true
+    }
+
+    /// Until `news` has some. If the player ends before that, this says why.
+    fn wait(&mut self, news: impl AsFd) -> Result<()> {
+        loop {
+            let mut both = [
+                PollFd::new(&news, PollFlags::IN),
+                PollFd::new(&self.from, PollFlags::IN),
+            ];
+            until(&mut both, None)?;
+            let [news, more] = both.map(|one| !one.revents().is_empty());
+            if news {
+                return Ok(());
+            }
+            if more && !self.read() {
+                return Err(self.ended());
+            }
+        }
+    }
+
+    /// Why it is gone, if it is
+    fn rest(&mut self) -> Option<Error> {
+        let start = Instant::now();
+        while let Some(left) = PATIENCE.checked_sub(start.elapsed()) {
+            let mut more = [PollFd::new(&self.from, PollFlags::IN)];
+            until(&mut more, Some(left)).ok()?;
+            if !more[0].revents().is_empty() && !self.read() {
+                return Some(self.ended());
+            }
+        }
+        None
+    }
+
+    fn ended(&self) -> Error {
+        match reason(&String::from_utf8_lossy(&self.end)) {
+            Some(why) => anyhow!("The scene's player ended: {why}"),
+            None => anyhow!("The scene's player ended"),
+        }
+    }
+}
+
+/// What it wrote last if that was about a problem
+fn reason(log: &str) -> Option<String> {
+    // [2027-01-02T01:50:53Z ERROR] no such file
+    let mut lines = log.lines().rev().filter(|line| !line.trim().is_empty());
+    let error = (lines.clone()).find_map(|line| Some(line.split_once("ERROR]")?.1));
+    // Or someone else wrote it, like the lock.
+    let why = error.or_else(|| lines.next().filter(|line| !line.starts_with('[')))?;
+    let letters = why.trim().chars().filter(|letter| !letter.is_control());
+    Some(letters.take(200).collect())
+}
+
+fn until(news: &mut [PollFd], time: Option<Duration>) -> Result<()> {
+    let time = time.map(|time| Timespec {
+        tv_sec: time.as_secs() as i64,
+        tv_nsec: time.subsec_nanos().into(),
+    });
+    match poll(news, time.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The graphics card with these numbers
+fn open(major: u32, minor: u32) -> Result<File> {
+    const CARDS: u32 = 226;
+    ensure!(major == CARDS, "The scene's player has no graphics card");
+    let card = format!("/dev/char/{major}:{minor}");
+    let card = File::options().read(true).write(true).open(card);
+    card.context("The graphics card can't be opened")
+}
+
+/// A list in the driver of the graphics card that both sides know. Each picture has a number on it, and is free for the
+/// player again when the list got that far.
+struct Timeline {
+    card: File,
+    list: u32,
+}
+
+impl Timeline {
+    fn new(card: File, list: &OwnedFd) -> Result<Self> {
+        /// `struct drm_syncobj_handle`
+        #[repr(C)]
+        struct Handle {
+            handle: u32,
+            flags: u32,
+            fd: i32,
+            pad: u32,
+            point: u64,
+        }
+        const FD_TO_HANDLE: u32 = 0xC018_64C2; // DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE
+        let mut ask = Handle {
+            handle: 0,
+            flags: 0,
+            fd: list.as_raw_fd(),
+            pad: 0,
+            point: 0,
+        };
+        // SAFETY: that is how Linux defines it. It only writes into `ask`.
+        let done = unsafe { libc::ioctl(card.as_raw_fd(), FD_TO_HANDLE as _, &raw mut ask) };
+        ensure!(
+            done == 0,
+            "Its list is not one: {}",
+            io::Error::last_os_error()
+        );
+        Ok(Self {
+            card,
+            list: ask.handle,
+        })
+    }
+
+    /// This picture, and all before it
+    fn give_back(&self, point: u64) -> Result<()> {
+        /// `struct drm_syncobj_timeline_array`
+        #[repr(C)]
+        struct Points {
+            handles: u64,
+            points: u64,
+            count: u32,
+            flags: u32,
+        }
+        const SIGNAL: u32 = 0xC018_64CD; // DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL
+        let mut ask = Points {
+            handles: &raw const self.list as u64,
+            points: &raw const point as u64,
+            count: 1,
+            flags: 0,
+        };
+        // SAFETY: that is how Linux defines it. It reads one number from each address.
+        let done = unsafe { libc::ioctl(self.card.as_raw_fd(), SIGNAL as _, &raw mut ask) };
+        ensure!(
+            done == 0,
+            "A picture can't be given back: {}",
+            io::Error::last_os_error()
+        );
+        Ok(())
+    }
+}
+
+/// Nothing else is there for a scene and its player: no internet, no files of the user, no sound and no desktop.
+/// `player` is the folder with the program and its libraries.
+fn lock(player: &Path, assets: &Path, scene: &Path, socket: &Path) -> Command {
+    let mut lock = Command::new("bwrap");
+    lock.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    ]);
+    lock.args(["--ro-bind", "/usr", "/usr"]);
+    for folder in ["bin", "lib", "lib64"] {
+        lock.args(["--symlink", &format!("usr/{folder}"), &format!("/{folder}")]);
+    }
+    // What the drivers, fonts and clocks need. Not every system has all of them.
+    for name in [
+        "alternatives",
+        "fonts",
+        "ld.so.cache",
+        "localtime",
+        "vulkan",
+    ] {
+        let file = format!("/etc/{name}");
+        lock.args(["--ro-bind-try", &file, &file]);
+    }
+    lock.args(["--ro-bind", "/sys", "/sys", "--proc", "/proc"]);
+    lock.args(["--dev", "/dev", "--tmpfs", "/tmp"]);
+    for device in fs::read_dir("/dev").into_iter().flatten().flatten() {
+        let name = device.file_name();
+        if name == "dri" || name.to_string_lossy().starts_with("nvidia") {
+            lock.arg("--dev-bind").args([device.path(), device.path()]);
+        }
+    }
+    for (from, to) in [
+        (player, "/player"),
+        (assets, "/assets"),
+        (scene, "/scene/scene.pkg"),
+        (&scene.with_file_name("project.json"), "/scene/project.json"),
+        (socket, "/talk"),
+    ] {
+        lock.arg("--ro-bind").arg(from).arg(to);
+    }
+    lock.args(["--remount-ro", "/"]);
+    for (name, value) in [
+        ("HOME", "/tmp"),
+        ("LANG", "C.UTF-8"),
+        ("LD_LIBRARY_PATH", "/player/lib"),
+    ] {
+        lock.args(["--setenv", name, value]);
+    }
+    lock.args(["/player/owe-scene", "--ipc", "/talk"]);
+    lock.args(["--path", "/scene/scene.pkg", "--assets", "/assets"]);
+    lock
+}
+
+/// Those that we can take as well, the best ones first
+fn both(theirs: &[Format], ours: &gst::Caps) -> Vec<Format> {
+    let fits =
+        |format: &&Format| format.planes == 1 && ours.can_intersect(&caps(**format, (16, 16)));
+    let mut both: Vec<_> = theirs.iter().filter(fits).copied().collect();
+    both.sort_by_key(|format| format.modifier == 0); // graphics cards are slow with plain lines
+    both
+}
+
+/// What GStreamer calls such pictures
+fn caps(format: Format, (width, height): (u32, u32)) -> gst::Caps {
+    let mut name = String::from_utf8_lossy(&format.fourcc.to_le_bytes()).into_owned();
+    if format.modifier != 0 {
+        name += &format!(":0x{:016x}", format.modifier);
+    }
+    gst::Caps::builder("video/x-raw")
+        .features(["memory:DMABuf"])
+        .field("format", "DMA_DRM")
+        .field("drm-format", name)
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(0, 1)) // they come when they come
+        .build()
+}
+
+fn percent(speed: f32) -> u32 {
+    ((speed * 100.0).round() as u32).clamp(10, 400)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// All that a lock needs, with a script in the place of the player
+    struct Place(PathBuf);
+
+    impl Place {
+        /// Where `bwrap` can't run there is none. No scene starts there either.
+        fn new(name: &str, script: &str) -> Option<Self> {
+            let mut try_it = Command::new("bwrap");
+            let can = try_it.args(["--ro-bind", "/", "/", "true"]).status();
+            can.ok().filter(|end| end.success())?;
+            std::env::var_os("XDG_RUNTIME_DIR")?;
+            let name = format!("kosmicengine-{name}-{}", std::process::id());
+            let place = Self(std::env::temp_dir().join(name));
+            for folder in ["player/lib", "assets", "steam"] {
+                fs::create_dir_all(place.0.join(folder)).unwrap();
+            }
+            for file in ["scene.pkg", "project.json", "preview.jpg"] {
+                fs::write(place.0.join("steam").join(file), file).unwrap();
+            }
+            fs::write(place.0.join("assets/shared"), "").unwrap();
+            let player = place.0.join("player/owe-scene");
+            fs::write(&player, script).unwrap();
+            fs::set_permissions(player, fs::Permissions::from_mode(0o755)).unwrap();
+            Some(place)
+        }
+
+        /// The player, the shared files and the scene
+        fn all(&self) -> [PathBuf; 3] {
+            ["player", "assets", "steam/scene.pkg"].map(|name| self.0.join(name))
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The script tells what it sees.
+    #[test]
+    fn the_lock_shows_nothing_else() {
+        let script = r#"#!/bin/sh
+            cd /
+            echo root: *
+            echo scene: $(ls -A /scene) $(cat /scene/scene.pkg)
+            echo assets: $(ls -A /assets)
+            echo others: $(ls -A /home /root /run /var /mnt /media /opt /srv /boot 2>/dev/null)
+            echo own: $(ls -A /tmp) $HOME
+            echo etc: $(ls -A /etc)
+            echo sockets: $(find /dev /etc /proc/self /scene /talk /tmp -type s 2>/dev/null)
+            echo network: $(tail -n +3 /proc/net/dev | cut -d: -f1)
+            echo programs: $(ls /proc | grep -c '^[0-9]')
+            echo words: $(env | grep -v '^PWD\|^SHLVL\|^_=\|^OLDPWD' | cut -d= -f1 | sort)
+            echo asked: "$@"
+            echo writes: $(for to in /scene/new /assets/new /usr/new /player/new; do touch $to 2>/dev/null && echo $to; done)
+            echo devices: $(ls /dev | grep -v '^nvidia\|^dri$\|^console$')
+        "#;
+        let Some(place) = Place::new("lock", script) else {
+            return;
+        };
+        let [player, assets, scene] = place.all();
+        let socket = place.0.join("socket");
+        let _listens = UnixListener::bind(&socket).unwrap();
+        let answer = lock(&player, &assets, &scene, &socket).output().unwrap();
+        let [says, problem] =
+            [answer.stdout, answer.stderr].map(|all| String::from_utf8(all).unwrap());
+        let about = |what: &str| {
+            let line = says
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{what}:")));
+            line.unwrap_or_else(|| panic!("{says}{problem}"))
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            about("root"),
+            "assets bin dev etc lib lib64 player proc scene sys talk tmp usr"
+        );
+        assert_eq!(about("scene"), "project.json scene.pkg scene.pkg");
+        assert_eq!(about("assets"), "shared");
+        assert_eq!(about("others"), "");
+        assert_eq!(about("own"), "/tmp");
+        for file in about("etc").split(' ') {
+            assert!(
+                [
+                    "alternatives",
+                    "fonts",
+                    "ld.so.cache",
+                    "localtime",
+                    "vulkan"
+                ]
+                .contains(&file),
+                "{file}"
+            );
+        }
+        assert_eq!(about("sockets"), "/talk");
+        assert_eq!(about("network"), "lo");
+        assert!(about("programs").parse::<u32>().unwrap() < 10);
+        assert_eq!(about("words"), "HOME LANG LD_LIBRARY_PATH");
+        assert_eq!(
+            about("asked"),
+            "--ipc /talk --path /scene/scene.pkg --assets /assets"
+        );
+        assert_eq!(about("writes"), "");
+        assert_eq!(
+            about("devices"),
+            "core fd full null ptmx pts random shm stderr stdin stdout tty urandom zero"
+        );
+    }
+
+    /// Whoever shows the scene hears that.
+    #[test]
+    fn a_player_that_ends_says_why() {
+        gst::init().unwrap();
+        let script = "#!/bin/sh\necho '[now ERROR] no such scene' >&2\n";
+        let Some(place) = Place::new("ends", script) else {
+            return;
+        };
+        let wish = Wish {
+            size: (1920, 1080),
+            rate: 60,
+            speed: 1.0,
+            options: BTreeMap::new(),
+        };
+        let [player, assets, file] = place.all();
+        let scene = Scene::start(&player, &assets, &file, wish).unwrap();
+        let (pipeline, film) = (gst::Pipeline::new(), scene.feed());
+        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+        pipeline.add_many([film.upcast_ref(), &sink]).unwrap();
+        film.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Ready).unwrap();
+        scene.begin();
+        let time = gst::ClockTime::from_seconds(10);
+        let bus = pipeline.bus().unwrap();
+        let news = bus.timed_pop_filtered(time, &[gst::MessageType::Error]);
+        pipeline.set_state(gst::State::Null).unwrap();
+        let news = news.expect("nobody heard of it");
+        let gst::MessageView::Error(err) = news.view() else {
+            unreachable!();
+        };
+        let why = "The scene's player ended: no such scene";
+        assert_eq!(err.error().to_string(), why);
+        assert!(scene.running().is_none());
+    }
+
+    #[test]
+    fn picks_a_format_both_know() {
+        gst::init().unwrap();
+        let code = |name: &[u8; 4]| u32::from_le_bytes(*name);
+        let format = |name, modifier, planes| Format {
+            fourcc: code(name),
+            modifier,
+            planes,
+        };
+        let ours = "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+            drm-format={AB24, XB24, AB24:0x0300000000606015, AB24:0x0300000000606014}";
+        let ours = ours.parse::<gst::Caps>().unwrap();
+        let (flat, other) = (format(b"AB24", 0, 1), format(b"XB24", 0, 1));
+        let tiled = format(b"AB24", 0x0300_0000_0060_6014, 1);
+        let theirs = [
+            format(b"AB24", 7, 1),                     // not ours
+            format(b"AB24", 0x0300_0000_0060_6015, 2), // in two parts
+            flat,
+            tiled,
+            other,
+        ];
+        assert_eq!(both(&theirs, &ours), [tiled, flat, other]);
+        assert_eq!(both(&theirs[..2], &ours), []);
+        assert_eq!(both(&theirs, &gst::Caps::new_empty()), []);
+    }
+
+    #[test]
+    fn says_why_it_ended() {
+        let info = "[2027-01-02T01:50:53Z INFO ] vulkan device: NVIDIA GeForce RTX 4070 SUPER\n";
+        assert_eq!(reason(info), None);
+        assert_eq!(reason(""), None);
+        let error = format!("{info}[2027-01-02T01:50:53Z ERROR] no such file\n{info}\n");
+        assert_eq!(reason(&error).unwrap(), "no such file");
+        let lock = "bwrap: Can't find source path /missing: No such file or directory\n";
+        assert_eq!(reason(lock).unwrap(), lock.trim());
+        let strange = "\u{1b}[31mred\u{7}\n";
+        assert!(!reason(strange).unwrap().contains(['\u{1b}', '\u{7}']));
+        assert!(reason(&"long ".repeat(1000)).unwrap().len() < 300);
+    }
+}

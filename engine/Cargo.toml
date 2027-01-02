@@ -10,6 +10,7 @@ default = ["player"]
 player = [
     "dep:cosmic-client-toolkit",
     "dep:gst",
+    "dep:gst-allocators",
     "dep:gst-app",
     "dep:libc",
     "dep:gst-gl",
@@ -30,6 +31,7 @@ required-features = ["player"]
 anyhow = "1"
 cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols", optional = true }
 gst = { package = "gstreamer", version = "0.25", features = ["v1_24"], optional = true }
+gst-allocators = { package = "gstreamer-allocators", version = "0.25", features = ["v1_24"], optional = true }
 gst-app = { package = "gstreamer-app", version = "0.25", features = ["v1_24"], optional = true }
 gst-gl = { package = "gstreamer-gl", version = "0.25", features = ["v1_24"], optional = true }
 gst-gl-wayland = { package = "gstreamer-gl-wayland", version = "0.25", features = ["v1_24"], optional = true }

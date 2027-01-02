@@ -16,7 +16,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,7 +28,11 @@ use kosmicengine::{Fit, Graphics, Look, Wallpaper};
 use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_client::{Connection, Proxy};
 
-use crate::{screen::Target, smooth::Smooth};
+use crate::{
+    scene::{Scene, Wish},
+    screen::Target,
+    smooth::Smooth,
+};
 
 /// The start of every shader. `scaled` makes a picture larger or smaller in one direction, from up to 31 of its pixels
 /// (Lanczos), which keeps lines sharp and small patterns calm.
@@ -522,12 +526,12 @@ impl Turns {
 struct Film {
     pipeline: gst::Pipeline,
     paint: Arc<Mutex<Paint>>,
-    /// Lets fewer pictures through
-    limit: gst::Element,
-    /// Makes more of them for a slow video
-    smooth: Smooth,
+    /// Lets fewer pictures through, and makes more of them for a slow video. A scene comes at the right pace.
+    pace: Option<(gst::Element, Smooth)>,
     /// Where the pictures come to the graphics card
     entry: gst::Pad,
+    /// Draws them on the screen
+    sink: gst::Element,
     /// Seconds of a video that fades into itself. The others go on by themselves.
     length: Option<f32>,
     looping: Option<JoinHandle<()>>,
@@ -549,32 +553,44 @@ impl Film {
         if let Some(cuda) = other.and_then(|film| film.pipeline.context("gst.cuda.context")) {
             pipeline.set_context(&cuda);
         }
-        let (mut film, sink) = fill(pipeline, wallpaper, graphics, target, display)?;
-        let bus = film.pipeline.bus().context("The pipeline has no bus")?;
-        let display = display.clone();
-        bus.set_sync_handler(move |_, message| {
-            if let gst::MessageView::NeedContext(need) = message.view()
-                && need.context_type() == *gst_gl::GL_DISPLAY_CONTEXT_TYPE
-                && let Some(asks) = message
-                    .src()
-                    .and_then(|src| src.downcast_ref::<gst::Element>())
-            {
-                let context = gst::Context::new(need.context_type(), true);
-                context.set_gl_display(&display);
-                asks.set_context(&context);
-            }
-            gst::BusSyncReply::Pass
-        });
-        wait_for_picture(&film.pipeline, &bus)?;
+        let mut film = fill(pipeline, None, wallpaper, graphics, target, display)?;
+        wait_for_picture(&film.pipeline, &film.bus()?)?;
         let_it_sleep(&film.pipeline);
-        let context = (sink.property::<Option<gst_gl::GLContext>>("context"))
-            .context("The video is not drawn with OpenGL")?;
+        film.appear(target)?;
+        Ok(film)
+    }
+
+    /// The same for a scene. Its first picture takes seconds, [`Player::ready`] waits for it.
+    fn begin(
+        scene: &Scene,
+        wallpaper: &Wallpaper,
+        graphics: &Graphics,
+        target: &Target,
+        display: &GLDisplayWayland,
+    ) -> Result<Self> {
+        let pipeline = gst::Pipeline::new();
+        let film = fill(pipeline, Some(scene), wallpaper, graphics, target, display)?;
+        // If one of these fails, the reason comes over the bus.
+        let _ = film.pipeline.set_state(gst::State::Ready);
+        scene.begin();
+        let _ = film.pipeline.set_state(gst::State::Paused);
+        Ok(film)
+    }
+
+    fn bus(&self) -> Result<gst::Bus> {
+        self.pipeline.bus().context("The pipeline has no bus")
+    }
+
+    /// Its first picture is there, still see-through.
+    fn appear(&mut self, target: &Target) -> Result<()> {
+        let context = (self.sink).property::<Option<gst_gl::GLContext>>("context");
+        let context = context.context("The video is not drawn with OpenGL")?;
         never_wait(&context)?;
         no_fences(&context);
         let surface = surface(&context).context("GStreamer draws into something unknown")?;
         // SAFETY: GStreamer got its connection from `display`.
-        film.viewport = Some(unsafe { target.fit(surface) }?);
-        Ok(film)
+        self.viewport = Some(unsafe { target.fit(surface) }?);
+        Ok(())
     }
 
     /// Starts the other film shortly before this one ends. `which` is 0 for the lower one and 1 for the upper one, which
@@ -615,7 +631,7 @@ impl Film {
         failed: Arc<AtomicBool>,
         mut bell: UnixStream,
     ) -> Result<()> {
-        let bus = self.pipeline.bus().context("The pipeline has no bus")?;
+        let bus = self.bus()?;
         let pipeline = self.pipeline.clone();
         let paint = self.paint.clone();
         let takes_turns = self.length.is_some();
@@ -698,7 +714,25 @@ pub struct Player {
     /// A picture only moves while it fades.
     still: bool,
     failed: Arc<AtomicBool>,
+    /// What draws the pictures if it is a scene. It ends after the films.
+    scene: Option<Scene>,
+    /// Until a scene can be seen
+    coming: Option<Coming>,
 }
+
+/// What a scene that starts still needs
+struct Coming {
+    since: Instant,
+    target: Target,
+    bell: UnixStream,
+    /// How long it opens
+    intro: Duration,
+}
+
+/// So long a scene may take for its first picture. The slowest one of 16 took 2.4 seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// How often to look whether it is there
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 impl Player {
     /// Starts it see-through, `fade` brings it in. `bell` rings if it breaks later on.
@@ -712,6 +746,9 @@ impl Player {
         display: &GLDisplayWayland,
         bell: UnixStream,
     ) -> Result<Self> {
+        if wallpaper.is_scene() {
+            return Self::scene(wallpaper, graphics, target, display, bell);
+        }
         let mut wallpaper = wallpaper.clone();
         if let Some((file, _)) = copy {
             wallpaper.file = file.to_string_lossy().into();
@@ -766,6 +803,8 @@ impl Player {
             turns: Arc::new(Mutex::new(turns)),
             still: !wallpaper.moving,
             failed: Arc::new(AtomicBool::new(false)),
+            scene: None,
+            coming: None,
         };
         for (which, film) in player.films.iter_mut().enumerate() {
             film.length = pair.then_some(length);
@@ -787,6 +826,64 @@ impl Player {
         }
         player.pause(false);
         Ok(player)
+    }
+
+    fn scene(
+        wallpaper: &Wallpaper,
+        graphics: &Graphics,
+        target: &Target,
+        display: &GLDisplayWayland,
+        bell: UnixStream,
+    ) -> Result<Self> {
+        let scene = Scene::new(
+            Path::new(&wallpaper.file),
+            wish(wallpaper, graphics, target),
+        )?;
+        let film = Film::begin(&scene, wallpaper, graphics, target, display)?;
+        let turns = Turns {
+            paused: false,
+            films: Vec::new(),
+        };
+        Ok(Self {
+            films: vec![film],
+            first: gst::ClockTime::ZERO,
+            length: gst::ClockTime::ZERO,
+            turns: Arc::new(Mutex::new(turns)),
+            still: false,
+            failed: Arc::new(AtomicBool::new(false)),
+            scene: Some(scene),
+            coming: Some(Coming {
+                since: Instant::now(),
+                target: target.clone(),
+                bell,
+                intro: Duration::from_secs_f32(wallpaper.intro / wallpaper.look.speed),
+            }),
+        })
+    }
+
+    /// Whether it can be seen now. If not, this tells when to ask again. Only scenes need that.
+    pub fn ready(&mut self) -> Result<Option<Duration>> {
+        let (Some(scene), Some(coming)) = (&self.scene, &self.coming) else {
+            return Ok(None);
+        };
+        let film = &mut self.films[0];
+        if film.looping.is_none() {
+            if !has_picture(film.bus()?.pop_filtered(&FIRST))? {
+                ensure!(coming.since.elapsed() < PATIENCE, "It does not start");
+                return Ok(Some(LOOK_AGAIN));
+            }
+            film.appear(&coming.target)?;
+            let bell = coming.bell.try_clone()?;
+            film.keep_going(0, self.turns.clone(), self.failed.clone(), bell)?;
+            film.pipeline.set_state(gst::State::Playing)?;
+        }
+        ensure!(!self.failed(), "It ended again at once");
+        let left = (coming.intro).saturating_sub(scene.running().unwrap_or_default());
+        if !left.is_zero() {
+            return Ok(Some(left));
+        }
+        self.coming = None;
+        Ok(None)
     }
 
     pub fn failed(&self) -> bool {
@@ -818,9 +915,10 @@ impl Player {
     /// Changes what can change while it plays. For the rest, see [`Player::fits`].
     pub fn change(&self, look: &Look, graphics: &Graphics) {
         for (film, runs) in self.films.iter().zip(self.running()) {
-            film.limit
-                .set_property("max-rate", in_video(most(graphics), look.speed));
-            film.smooth.limit(most(graphics));
+            if let Some((limit, smooth)) = &film.pace {
+                limit.set_property("max-rate", in_video(most(graphics), look.speed));
+                smooth.limit(most(graphics));
+            }
             let mut paint = film.paint.lock().unwrap();
             let faster = paint.look.speed != look.speed;
             let other = paint.look != *look;
@@ -900,6 +998,27 @@ fn most(graphics: &Graphics) -> i32 {
         Graphics::MOST_FPS.. => i32::MAX,
         fps => fps as i32,
     }
+}
+
+/// The slowest screen that a scene is drawn for, and the slowest limit
+const LEAST_FPS: u32 = 5;
+
+/// How a scene has to be drawn for this screen
+fn wish(wallpaper: &Wallpaper, graphics: &Graphics, target: &Target) -> Wish {
+    Wish {
+        size: pixels(target.size, graphics),
+        rate: (target.rate.round() as u32)
+            .min(most(graphics) as u32)
+            .max(LEAST_FPS),
+        speed: wallpaper.look.speed,
+        options: wallpaper.options.clone(),
+    }
+}
+
+/// How many of them someone wants to have drawn
+fn pixels((width, height): (u32, u32), graphics: &Graphics) -> (u32, u32) {
+    let part = |pixels: u32| ((pixels as f32 * graphics.resolution) as u32).max(1);
+    (part(width), part(height))
 }
 
 /// The same limit for a second of the video, which takes longer or shorter than a real one
@@ -1168,14 +1287,18 @@ fn wait_for_picture(pipeline: &gst::Pipeline, bus: &gst::Bus) -> Result<()> {
 
 fn wait(pipeline: &gst::Pipeline, bus: &gst::Bus, time: gst::ClockTime) -> Result<()> {
     let _ = pipeline.set_state(gst::State::Paused); // if that fails, the reason comes over the bus
-    let ready = bus.timed_pop_filtered(
-        time,
-        &[gst::MessageType::AsyncDone, gst::MessageType::Error],
-    );
-    match ready.as_ref().map(|message| message.view()) {
-        Some(gst::MessageView::AsyncDone(_)) => Ok(()),
+    let news = bus.timed_pop_filtered(time, &FIRST);
+    ensure!(has_picture(news)?, "It does not start");
+    Ok(())
+}
+
+/// What the bus says once the first picture is there, or if there will be none
+const FIRST: [gst::MessageType; 2] = [gst::MessageType::AsyncDone, gst::MessageType::Error];
+
+fn has_picture(news: Option<gst::Message>) -> Result<bool> {
+    match news.as_ref().map(|news| news.view()) {
         Some(gst::MessageView::Error(err)) => bail!("{}", err.error()),
-        _ => bail!("It does not start"),
+        news => Ok(news.is_some()),
     }
 }
 
@@ -1278,7 +1401,8 @@ fn close_gap(pad: &gst::Pad) {
 /// The way from a decoded picture to one with its look, as large as the screen
 struct Drawing {
     chain: Vec<gst::Element>,
-    limit: gst::Element,
+    /// A scene has none.
+    limit: Option<gst::Element>,
     entry: gst::Pad,
     paint: Arc<Mutex<Paint>>,
 }
@@ -1287,29 +1411,28 @@ fn make(name: &str) -> Result<gst::Element, gst::glib::BoolError> {
     gst::ElementFactory::make(name).build()
 }
 
-fn drawing(
-    wallpaper: &Wallpaper,
-    graphics: &Graphics,
-    (width, height): (u32, u32),
-) -> Result<Drawing> {
+fn drawing(wallpaper: &Wallpaper, graphics: &Graphics, size: (u32, u32)) -> Result<Drawing> {
     let mut chain = Vec::new();
     if !wallpaper.moving {
         chain.push(make("imagefreeze")?);
         chain.push(only("video/x-raw(ANY), framerate=60/1")?);
     }
-    let limit = make("videorate")?;
-    limit.set_property("drop-only", true);
-    limit.set_property("max-rate", in_video(most(graphics), wallpaper.look.speed));
+    let mut limit = None;
+    if !wallpaper.is_scene() {
+        let rate = limit.insert(make("videorate")?);
+        rate.set_property("drop-only", true);
+        rate.set_property("max-rate", in_video(most(graphics), wallpaper.look.speed));
+        chain.push(rate.clone());
+    }
     let upload = make("glupload")?;
-    chain.extend([limit.clone(), upload.clone(), make("glcolorconvert")?]);
+    chain.extend([upload.clone(), make("glcolorconvert")?]);
 
     let draw = |code: &str, size: (u32, u32)| -> Result<[gst::Element; 2]> {
         let shader = make("glshader")?;
         shader.set_property("fragment", format!("{HEAD}{code}"));
         Ok([shader, only(&drawn(size))?])
     };
-    let part = |pixels: u32| ((pixels as f32 * graphics.resolution) as u32).max(1);
-    let screen = (part(width), part(height));
+    let screen = pixels(size, graphics);
     let (mut blur, mut sizes) = (Vec::new(), Vec::new());
     if wallpaper.look.blur > 0.0 {
         for code in [SHRINK, BLUR, BLUR] {
@@ -1328,8 +1451,8 @@ fn drawing(
         shaders: [wide, high],
         blur,
         sizes,
-        video: (width, height),
-        real: (width, height),
+        video: size,
+        real: size,
         pixels: (0, 0),
         screen,
         look: wallpaper.look,
@@ -1388,36 +1511,44 @@ fn ahead(display: &GLDisplayWayland) -> Result<Vec<gst::Element>> {
     Ok(vec![queue, to_texture])
 }
 
-/// From the file to the screen
+/// From the file or the scene to the screen
 fn fill(
     pipeline: gst::Pipeline,
+    scene: Option<&Scene>,
     wallpaper: &Wallpaper,
     graphics: &Graphics,
     target: &Target,
     display: &GLDisplayWayland,
-) -> Result<(Film, gst::Element)> {
-    let source = source(Path::new(&wallpaper.file))?;
+) -> Result<Film> {
     let Drawing {
         mut chain,
         limit,
         entry,
         paint,
     } = drawing(wallpaper, graphics, target.size)?;
-    let smooth = Smooth::new(most(graphics));
-    chain.push(smooth.clone().upcast());
+    let pace = limit.map(|limit| (limit, Smooth::new(most(graphics))));
+    if let Some((_, smooth)) = &pace {
+        chain.push(smooth.clone().upcast());
+    }
     let sink = make("glimagesinkelement")?;
     sink.set_property("ignore-alpha", false);
     sink.set_property("force-aspect-ratio", false); // the shader fits it already
     chain.push(sink.clone());
-    if wallpaper.moving && !graphics.processor {
+    if let Some(scene) = scene {
+        sink.set_property("sync", false); // every picture is new
+        chain.insert(0, scene.feed().upcast());
+    } else if wallpaper.moving && !graphics.processor {
         chain.splice(0..0, ahead(display)?);
     }
-    pipeline.add(&source)?;
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
-    let way_in = chain[0].static_pad("sink").context("There is no way in")?;
-    close_gap(&way_in);
-    join(&source, way_in);
+    if scene.is_none() {
+        let source = source(Path::new(&wallpaper.file))?;
+        pipeline.add(&source)?;
+        let way_in = chain[0].static_pad("sink").context("There is no way in")?;
+        close_gap(&way_in);
+        join(&source, way_in);
+    }
 
     let overlay = (sink.dynamic_cast_ref::<gst_video::VideoOverlay>())
         .context("glimagesink can't draw into the desktop")?;
@@ -1429,14 +1560,33 @@ fn fill(
     let film = Film {
         pipeline,
         paint,
-        limit,
-        smooth,
+        pace,
         entry,
+        sink,
         length: None,
         looping: None,
         viewport: None,
     };
-    Ok((film, sink))
+    give_display(&film.bus()?, display);
+    Ok(film)
+}
+
+/// All films draw with the same one, see [`display`].
+fn give_display(bus: &gst::Bus, display: &GLDisplayWayland) {
+    let display = display.clone();
+    bus.set_sync_handler(move |_, message| {
+        if let gst::MessageView::NeedContext(need) = message.view()
+            && need.context_type() == *gst_gl::GL_DISPLAY_CONTEXT_TYPE
+            && let Some(asks) = message
+                .src()
+                .and_then(|src| src.downcast_ref::<gst::Element>())
+        {
+            let context = gst::Context::new(need.context_type(), true);
+            context.set_gl_display(&display);
+            asks.set_context(&context);
+        }
+        gst::BusSyncReply::Pass
+    });
 }
 
 /// A picture of this size on the graphics card

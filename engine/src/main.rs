@@ -9,9 +9,9 @@ mod job;
 mod loops;
 mod player;
 mod read;
+mod scene;
 mod screen;
 mod smooth;
-#[allow(dead_code)] // until something plays scenes
 mod talk;
 mod ways;
 
@@ -318,6 +318,12 @@ impl Stage {
     }
 }
 
+/// Whether all of them can be seen now. If not, this tells when to ask again.
+fn ready(players: &mut [Player]) -> Result<Option<Duration>> {
+    let left: Result<Vec<_>> = players.iter_mut().map(Player::ready).collect();
+    Ok(left?.into_iter().flatten().min())
+}
+
 /// For trying out: plays the files one after the other, each for 3 seconds, and stays at the last.
 fn play(files: &[&str]) -> Result<()> {
     let mut stage = Stage::new()?;
@@ -327,7 +333,10 @@ fn play(files: &[&str]) -> Result<()> {
     };
     for file in files {
         wallpaper.file = file.to_string();
-        let new = stage.start(&wallpaper, |_| Begin::Start)?;
+        let mut new = stage.start(&wallpaper, |_| Begin::Start)?;
+        while let Some(time) = ready(&mut new)? {
+            stage.wait(Some(time))?;
+        }
         stage.fade_to(new, Duration::from_secs(1))?;
         let shown = Instant::now();
         while let Some(rest) = Duration::from_secs(3).checked_sub(shown.elapsed()) {
