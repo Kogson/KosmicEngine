@@ -1140,9 +1140,18 @@ fn take(file: &Path, chain: &[gst::Element], to: &Path) -> Result<bool> {
 }
 
 fn save(sample: &gst::Sample, to: &Path) -> Result<()> {
-    let jpeg = gst::Caps::new_empty_simple("image/jpeg");
-    let jpeg = gst_video::convert_sample(sample, &jpeg, Some(gst::ClockTime::from_seconds(10)))?;
-    let jpeg = jpeg.buffer().context("There is no picture in it")?;
+    let mut picture = sample.clone();
+    // From 0 to 255, like everyone reads a JPEG. GStreamer would save the 16 to 235 of a video as they are, unless they
+    // become red, green and blue first.
+    for next in [
+        "video/x-raw, format=ARGB64",
+        "video/x-raw, format=Y444, colorimetry=1:4:7:1",
+        "image/jpeg",
+    ] {
+        let time = gst::ClockTime::from_seconds(10);
+        picture = gst_video::convert_sample(&picture, &next.parse()?, Some(time))?;
+    }
+    let jpeg = picture.buffer().context("There is no picture in it")?;
     std::fs::write(to, &jpeg.map_readable()?)?;
     Ok(())
 }
@@ -1563,11 +1572,23 @@ fn at_most(most: i32) -> Result<gst::Element> {
     Ok(rate)
 }
 
+/// A picture that stays as long as it is wanted. It becomes red, green and blue before: glcolorconvert takes everything else
+/// for a video that counts from 16 to 235, and a JPEG counts from 0 to 255.
+/// shortcut: some videos do that too and get too much contrast, for example from a GoPro. They need a shader for their
+/// planes, and GStreamer 1.24 doesn't even say so if they are in an MP4 file.
+fn freeze() -> Result<Vec<gst::Element>> {
+    Ok(vec![
+        make("videoconvert")?,
+        only("video/x-raw, format=RGBA")?,
+        make("imagefreeze")?,
+        only("video/x-raw(ANY), framerate=60/1")?,
+    ])
+}
+
 fn drawing(wallpaper: &Wallpaper, graphics: &Graphics, size: (u32, u32)) -> Result<Drawing> {
     let mut chain = Vec::new();
     if !wallpaper.moving {
-        chain.push(make("imagefreeze")?);
-        chain.push(only("video/x-raw(ANY), framerate=60/1")?);
+        chain.extend(freeze()?);
     }
     let mut limit = None;
     if !wallpaper.is_scene() {
@@ -1947,6 +1968,67 @@ mod tests {
             .collect();
         pipeline.set_state(gst::State::Null).unwrap();
         assert_eq!(seen, times);
+    }
+
+    /// The graphics card takes everything but red, green and blue for a video, which counts from 16 to 235.
+    #[test]
+    fn a_jpeg_keeps_its_contrast() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let caps =
+            "video/x-raw, format=Y444, width=32, height=32, framerate=0/1, colorimetry=1:4:0:0";
+        let from = gst_app::AppSrc::builder()
+            .caps(&caps.parse().unwrap())
+            .format(gst::Format::Time)
+            .build();
+        let to = gst_app::AppSink::builder().sync(false).build();
+        let mut chain = vec![from.clone().upcast()];
+        chain.extend(freeze().unwrap());
+        chain.push(to.clone().upcast());
+        pipeline.add_many(&chain).unwrap();
+        gst::Element::link_many(&chain).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let line = [[5_u8; 16], [250; 16]].concat();
+        let picture = [line.repeat(32), vec![128; 32 * 32 * 2]].concat();
+        from.push_buffer(gst::Buffer::from_slice(picture)).unwrap();
+        from.end_of_stream().unwrap();
+        let sample = to.try_pull_sample(gst::ClockTime::from_seconds(5));
+        pipeline.set_state(gst::State::Null).unwrap();
+        let sample = sample.unwrap();
+        let caps = sample.caps().unwrap().structure(0).unwrap();
+        assert_eq!(caps.get::<&str>("format"), Ok("RGBA"));
+        let picture = sample.buffer().unwrap().map_readable().unwrap();
+        for (x, bright) in [(3, 5), (28, 250)] {
+            let pixel = &picture[x * 4..x * 4 + 3];
+            assert!(
+                pixel.iter().all(|part| part.abs_diff(bright) < 4),
+                "{pixel:?}"
+            );
+        }
+    }
+
+    /// Videos count from 16 to 235, photos from 0 to 255.
+    #[test]
+    fn a_photo_is_as_bright_as_the_video() {
+        gst::init().unwrap();
+        let to =
+            std::env::temp_dir().join(format!("kosmicengine-photo-{}.jpg", std::process::id()));
+        for (caps, dark, bright) in [
+            ("format=RGBA", [0_u8; 4].as_slice(), [255; 4].as_slice()),
+            ("format=UYVY, colorimetry=bt709", &[128, 16], &[128, 235]),
+            ("format=UYVY, colorimetry=bt601", &[128, 16], &[128, 235]),
+        ] {
+            let line = [dark.repeat(16), bright.repeat(16)].concat();
+            let picture = gst::Buffer::from_slice(line.repeat(32));
+            let caps = format!("video/x-raw, width=32, height=32, framerate=0/1, {caps}");
+            let sample = gst::Sample::builder().buffer(&picture);
+            save(&sample.caps(&caps.parse().unwrap()).build(), &to).unwrap();
+            let photo = image::open(&to).unwrap().to_rgb8();
+            let seen = [3, 28].map(|x| photo.get_pixel(x, 16).0);
+            assert!(seen[0].iter().all(|part| *part < 3), "{caps}: {seen:?}");
+            assert!(seen[1].iter().all(|part| *part > 252), "{caps}: {seen:?}");
+        }
+        std::fs::remove_file(to).unwrap();
     }
 
     #[test]
