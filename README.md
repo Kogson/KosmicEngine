@@ -3,7 +3,7 @@
 A free and open source wallpaper engine for the [COSMIC](https://system76.com/cosmic) desktop. Videos, gifs, pictures and
 scenes take turns behind your windows. It only changes the wallpaper: your theme, colors and bar stay as they are.
 
-![The window of KosmicEngine in front of a green and violet wallpaper, with four wallpapers and their options](pictures/window.png)
+![The window of KosmicEngine in front of a blue forest with waterfalls and a big moon, with four wallpapers and their options](pictures/window.jpg)
 
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
 - **From Steam:** if you have Wallpaper Engine, its videos and scenes are only a click away, see below. Scenes are drawn
@@ -40,7 +40,7 @@ If you have [Kosmic](https://github.com/Kogson/Kosmic), KosmicEngine is a page i
 On Pop!_OS 24.04:
 
 ```sh
-sudo apt install gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+sudo apt install curl gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
 curl -LO https://github.com/Kogson/KosmicEngine/releases/latest/download/kosmicengine.tar.xz
 tar xf kosmicengine.tar.xz
 kosmicengine/install.sh
@@ -58,11 +58,15 @@ If you have [Wallpaper Engine](https://store.steampowered.com/app/431960) in Ste
 It shows the videos and scenes you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its
 own look, shuffle and the login screen, which shows a photo of a scene.
 
+![The page "From Steam" with eight scenes and videos, and a button to add each of them](pictures/steam.jpg)
+
 KosmicEngine needs no account for this. It only reads the folder that Steam downloads them to and changes nothing in there.
 On the same drive an added one takes no extra space, and it stays when you unsubscribe in Steam. Web wallpapers can't be
 shown, the page tells you how many of those you have.
 
 **Scenes** are no videos, your graphics card draws them live:
+
+![Four desktops, each with another scene: waterfalls at night, mountains under the milky way, an ocean with a planet, and a cat in green water](pictures/scenes.jpg)
 
 - They show as many pictures a second as your screen, or as the "Frame limit" allows.
 - The options of their makers, like the color of a clock or how much it rains, have a page of their own. You see every change
@@ -132,7 +136,7 @@ The wallpapers you added stay in `~/.local/share/kosmicengine/wallpapers`, and y
 
 ## Build it yourself
 
-1. Install [Rust](https://rustup.rs) and these packages, besides the ones from above:
+1. Install these packages, besides the ones from above, then [Rust](https://rustup.rs):
 
    ```sh
    sudo apt install git build-essential pkg-config libxkbcommon-dev libwayland-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
@@ -159,6 +163,23 @@ The wallpapers you added stay in `~/.local/share/kosmicengine/wallpapers`, and y
 
 Tests: `cargo test --workspace` and `./test-install.sh`. The page in Kosmic can be older or newer than the service, so the
 settings have to stay readable in both directions.
+
+## The wallpapers in the pictures
+
+They are from the Steam Workshop, belong to the people who made them, and are not part of KosmicEngine. Thank you!
+
+| Wallpaper | By |
+|---|---|
+| [Waterfalls in Night Blues remix](https://steamcommunity.com/sharedfiles/filedetails/?id=3352532752) | Nemico, art by Wertus |
+| [Starry sky at midnight](https://steamcommunity.com/sharedfiles/filedetails/?id=3036895455) | 上杉绘梨衣 |
+| [The Ocean View](https://steamcommunity.com/sharedfiles/filedetails/?id=3154018878) | Mr.Arvore |
+| [Lonely Cat](https://steamcommunity.com/sharedfiles/filedetails/?id=3299228616) | Glory SPx |
+| [The Blue Hour](https://steamcommunity.com/sharedfiles/filedetails/?id=3005334833) | Blloopy |
+| [Circular Star](https://steamcommunity.com/sharedfiles/filedetails/?id=3158063102) | NorthWay |
+| [Ocean And Full Moon Ambience](https://steamcommunity.com/sharedfiles/filedetails/?id=2956215523) | VISUALDON and illustake |
+| [Relax Ambience](https://steamcommunity.com/sharedfiles/filedetails/?id=3208739106) | Fine |
+
+If one of them is yours and you don't want it here, [tell me](https://github.com/Kogson/KosmicEngine/issues) and it is gone.
 
 ## License
 
