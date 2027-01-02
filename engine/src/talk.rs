@@ -85,7 +85,6 @@ pub enum Said {
 }
 
 /// What we say
-#[allow(dead_code)] // until it hears of changes, the mouse and music
 pub enum Say<'a> {
     /// The first one. `own` are the scene's own options as JSON.
     Init {

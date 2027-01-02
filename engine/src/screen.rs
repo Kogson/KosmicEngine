@@ -64,6 +64,8 @@ use wayland_client::{
 #[derive(Clone)]
 pub struct Target {
     pub surface: WlSurface,
+    /// How the screen is called
+    pub name: String,
     /// In pixels
     pub size: (u32, u32),
     /// So many pictures the screen shows in a second.
@@ -291,11 +293,12 @@ impl Screen {
         let viewporter = self.state.viewporter.get()?;
         let sheets = self.state.sheets.iter();
         let targets = sheets.filter_map(|sheet| {
-            let mode = self.state.outputs.info(&sheet.output);
-            let mode = mode.and_then(|info| info.modes.into_iter().find(|mode| mode.current));
+            let info = self.state.outputs.info(&sheet.output)?;
+            let mode = info.modes.into_iter().find(|mode| mode.current);
             let mode = mode.filter(|mode| mode.refresh_rate > 0); // some have none
             Some(Target {
                 surface: sheet.layer.wl_surface().clone(),
+                name: info.name.unwrap_or_default(),
                 size: sheet.pixels,
                 rate: mode.map_or(60.0, |mode| mode.refresh_rate as f32 / 1000.0),
                 units: sheet.size?,

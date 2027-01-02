@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -28,11 +28,16 @@ use gst::{glib::WeakRef, prelude::*};
 use gst_allocators::prelude::*;
 use gst_app::AppSrc;
 use gst_video::{VideoFormat, VideoFrameFlags, VideoMeta};
-use kosmicengine::{options, scenes, steam};
+use kosmicengine::{Look, options, scenes, steam};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Map, Value};
 
-use crate::talk::{self, Canvas, Format, Said, Say};
+use crate::{
+    mouse::{self, Mouse},
+    player::on_picture,
+    sound::{self, Sound},
+    talk::{self, Canvas, Format, Said, Say},
+};
 
 /// Whoever doesn't listen or draw for so long is broken.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -61,7 +66,9 @@ pub struct Wish {
     pub size: (u32, u32),
     /// Pictures a second
     pub rate: u32,
-    pub speed: f32,
+    pub look: Look,
+    /// Who shows it. Without a screen nobody sees it, so it hears no music and no mouse.
+    pub screen: Option<String>,
     /// What is different from its own options
     pub options: BTreeMap<String, String>,
 }
@@ -98,12 +105,13 @@ impl Scene {
             from,
             end: Vec::new(),
         };
+        let state = State::new(wish, file.with_file_name("project.json"));
         Ok(Self {
             player,
-            state: Arc::new(Mutex::new(State::new(
-                wish,
-                file.with_file_name("project.json"),
-            ))),
+            state: Arc::new_cyclic(|me| {
+                let me = me.clone();
+                Mutex::new(State { me, ..state })
+            }),
             start: Mutex::new(Some((door, log))),
         })
     }
@@ -132,6 +140,7 @@ impl Scene {
             let Err(err) = listen(&state, door, &mut log);
             let mut state = state.lock().unwrap();
             state.ended = true;
+            state.attend();
             for film in state.films() {
                 gst::element_error!(film, gst::ResourceError::Read, ("{err:#}"));
             }
@@ -191,8 +200,18 @@ struct State {
     /// There are two while one fades to the other.
     films: Vec<WeakRef<AppSrc>>,
     picture: Option<gst::Sample>,
+    /// How large it draws
+    drawn: Option<(u32, u32)>,
     /// When the first picture came
     first: Option<Instant>,
+    /// What it wants to hear about, and the number of that wish
+    wants: (u64, Vec<String>),
+    /// So many pieces of music it got.
+    heard: u64,
+    sound: Option<Sound>,
+    mouse: Option<Mouse>,
+    /// For those two
+    me: Weak<Mutex<Self>>,
 }
 
 impl State {
@@ -209,7 +228,13 @@ impl State {
             asked: 0,
             films: Vec::new(),
             picture: None,
+            drawn: None,
             first: None,
+            wants: (0, Vec::new()),
+            heard: 0,
+            sound: None,
+            mouse: None,
+            me: Weak::new(),
         }
     }
 
@@ -250,6 +275,7 @@ impl State {
         if std::mem::replace(&mut self.paused, on) != on {
             self.until = None;
             self.say(if on { &Say::Pause } else { &Say::Play });
+            self.attend();
         }
     }
 
@@ -258,6 +284,69 @@ impl State {
         let until = self.paused.then(|| Instant::now() + MOMENT);
         if std::mem::replace(&mut self.until, until).is_none() {
             self.say(&Say::Play);
+        }
+    }
+
+    /// Whether it hears about that now. Only one that plays where someone sees it does.
+    fn attends(&self, kind: &str) -> bool {
+        let seen = !self.paused && !self.ended && self.drawn.is_some();
+        seen && self.wish.screen.is_some() && self.wants.1.iter().any(|one| one == kind)
+    }
+
+    /// Begins to listen and to follow the mouse, or ends it.
+    fn attend(&mut self) {
+        let me = self.me.clone();
+        if !self.attends("audio") {
+            self.sound = None;
+        } else if self.sound.is_none() {
+            let heard = move |sound: &[f32]| {
+                if let Some(state) = me.upgrade() {
+                    state.lock().unwrap().hear(sound);
+                }
+            };
+            self.sound = sound::listen(heard).ok();
+        }
+        let me = self.me.clone();
+        let screen = self.wish.screen.clone().filter(|_| self.attends("pointer"));
+        if screen.is_none() {
+            self.mouse = None;
+        } else if self.mouse.is_none() {
+            self.mouse = screen.and_then(|screen| {
+                let moved = move |place| {
+                    if let Some(state) = me.upgrade() {
+                        state.lock().unwrap().point(place);
+                    }
+                };
+                mouse::follow(screen, moved).ok()
+            });
+        }
+    }
+
+    fn hear(&mut self, sound: &[f32]) {
+        self.heard += 1;
+        self.mention(&Say::Music {
+            revision: self.wants.0,
+            number: self.heard,
+            sound,
+        });
+    }
+
+    /// `place` is on the screen, from 0 to 1.
+    fn point(&mut self, place: Option<(f32, f32)>) {
+        let Some(size) = self.drawn else { return };
+        let place =
+            place.and_then(|place| on_picture(place, size, self.wish.size, &self.wish.look));
+        let pixels = place.map(|(x, y)| (x * size.0 as f32, y * size.1 as f32));
+        self.mention(&Say::Mouse(pixels.unwrap_or((-1.0, -1.0)))); // that means it left
+    }
+
+    /// Says something that is old in a moment, if the player listens right now.
+    fn mention(&self, what: &Say) {
+        let Some(player) = &self.player else { return };
+        let mut listens = [PollFd::new(player, PollFlags::OUT)];
+        let now = until(&mut listens, Some(Duration::ZERO));
+        if now.is_ok() && listens[0].revents().contains(PollFlags::OUT) {
+            self.say(what);
         }
     }
 
@@ -271,7 +360,7 @@ impl State {
         let options = wish.options.iter();
         let options = options.map(|(name, value)| (name.clone(), Value::from(value.as_str())));
         let mut own: Map<_, _> = options.collect();
-        own.insert(SPEED.into(), percent(wish.speed).into());
+        own.insert(SPEED.into(), percent(wish.look.speed).into());
         let own = Value::Object(own).to_string();
         let rate = wish.rate.to_string();
         self.player = Some(player);
@@ -417,8 +506,13 @@ fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::conver
                 state.play();
             }
             Said::Wants { revision, kinds } => {
-                let kinds = &kinds;
-                state.lock().unwrap().say(&Say::Heard { revision, kinds });
+                let mut state = state.lock().unwrap();
+                state.say(&Say::Heard {
+                    revision,
+                    kinds: &kinds,
+                });
+                state.wants = (revision, kinds);
+                state.attend();
             }
             Said::Pictures(all) => {
                 let asked = state.lock().unwrap().formats.front() == Some(&all.format);
@@ -428,7 +522,11 @@ fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::conver
                     timeline.give_back(*last)?;
                 }
                 shown.clear();
+                let size = all.size;
                 album = Some(Album::new(all)?);
+                let mut state = state.lock().unwrap();
+                state.drawn = Some(size);
+                state.attend();
             }
             Said::New {
                 which,
@@ -582,7 +680,8 @@ fn reason(log: &str) -> Option<String> {
     Some(letters.take(200).collect())
 }
 
-fn until(news: &mut [PollFd], time: Option<Duration>) -> Result<()> {
+/// Waits for news, or until this time is over.
+pub fn until(news: &mut [PollFd], time: Option<Duration>) -> Result<()> {
     let time = time.map(|time| Timespec {
         tv_sec: time.as_secs() as i64,
         tv_nsec: time.subsec_nanos().into(),
@@ -755,8 +854,8 @@ fn news(old: &Wish, new: &Wish, own: impl Fn(&str) -> Option<String>) -> Vec<(St
     if old.rate != new.rate {
         news.push(("fps".into(), new.rate.to_string()));
     }
-    if old.speed != new.speed {
-        news.push((SPEED.into(), percent(new.speed).to_string()));
+    if old.look.speed != new.look.speed {
+        news.push((SPEED.into(), percent(new.look.speed).to_string()));
     }
     let names: BTreeSet<_> = old.options.keys().chain(new.options.keys()).collect();
     for name in names {
@@ -987,7 +1086,8 @@ mod tests {
         Wish {
             size: (1920, 1080),
             rate: 60,
-            speed: 1.0,
+            look: Look::default(),
+            screen: Some("DP-1".into()),
             options: options.iter().map(text).collect(),
         }
     }
@@ -1009,9 +1109,10 @@ mod tests {
             )
             .is_empty()
         );
+        let speed = 1.5;
         let new = Wish {
             rate: 30,
-            speed: 1.5,
+            look: Look { speed, ..old.look },
             ..wish(&[("rain", "1"), ("color", "0 1 0"), ("snow", "0")])
         };
         let text = |name: &str, value: &str| (name.to_string(), value.to_string());
@@ -1046,17 +1147,90 @@ mod tests {
         assert!(news(&wish(&[]), &new, |_| None).is_empty());
     }
 
-    /// The kinds of all messages so far
-    fn heard(mut from: &UnixStream) -> Vec<u16> {
+    /// The kinds and the words of all messages so far
+    fn messages(mut from: &UnixStream) -> Vec<(u16, Vec<u8>)> {
         from.set_nonblocking(true).unwrap();
-        let (mut all, mut kinds) = (Vec::new(), Vec::new());
+        let (mut all, mut messages) = (Vec::new(), Vec::new());
         let _ = from.read_to_end(&mut all);
         let mut rest = &all[..];
         while let [a, b, c, d, ..] = *rest {
-            kinds.push(u16::from_le_bytes([a, b]));
-            rest = &rest[usize::from(u16::from_le_bytes([c, d]))..];
+            let (one, next) = rest.split_at(usize::from(u16::from_le_bytes([c, d])));
+            messages.push((u16::from_le_bytes([a, b]), one[4..].to_vec()));
+            rest = next;
         }
-        kinds
+        messages
+    }
+
+    fn heard(from: &UnixStream) -> Vec<u16> {
+        messages(from).into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    /// One that wants these, and has a picture as large as the screen
+    fn curious(kinds: &[&str]) -> (State, UnixStream) {
+        let (ours, player) = UnixStream::pair().unwrap();
+        let mut state = State::new(wish(&[]), PathBuf::new());
+        state.player = Some(ours);
+        state.drawn = Some(state.wish.size);
+        state.wants = (7, kinds.iter().map(|kind| kind.to_string()).collect());
+        (state, player)
+    }
+
+    #[test]
+    fn it_hears_and_sees_only_while_it_is_seen() {
+        let (mut state, _player) = curious(&["pointer", "audio"]);
+        let attends = |state: &State| ["audio", "pointer"].map(|kind| state.attends(kind));
+        assert_eq!(attends(&state), [true; 2]);
+        state.paused = true;
+        assert_eq!(attends(&state), [false; 2]);
+        state.paused = false;
+        state.ended = true;
+        assert_eq!(attends(&state), [false; 2]);
+        state.ended = false;
+        let screen = state.wish.screen.take(); // for a photo
+        assert_eq!(attends(&state), [false; 2]);
+        state.wish.screen = screen;
+        state.drawn = None; // it can't say yet where on the picture that is
+        assert_eq!(attends(&state), [false; 2]);
+        assert_eq!(attends(&curious(&["mpris-v2", "pointer"]).0), [false, true]);
+    }
+
+    #[test]
+    fn the_mouse_goes_in_pixels_of_the_picture() {
+        let (mut state, player) = curious(&["pointer"]);
+        state.drawn = Some((3840, 2160)); // twice as large as the screen
+        state.point(Some((0.25, 1.0)));
+        state.point(None);
+        let places = messages(&player).into_iter().map(|(kind, words)| {
+            let number = |at: usize| f32::from_le_bytes(words[at..at + 4].try_into().unwrap());
+            (kind, number(0), number(4))
+        });
+        let all: Vec<_> = places.collect();
+        assert_eq!(all, [(5, 960.0, 2160.0), (5, -1.0, -1.0)]);
+    }
+
+    /// The player may have something better to do. Then it gets the next piece.
+    #[test]
+    fn music_waits_for_nobody() {
+        let (mut state, player) = curious(&["audio"]);
+        let sound = [0.5; 8192];
+        let start = Instant::now();
+        (0..100).for_each(|_| state.hear(&sound));
+        assert!(start.elapsed() < PATIENCE / 2);
+        let long =
+            |words: &[u8], at: usize| u64::from_le_bytes(words[at..at + 8].try_into().unwrap());
+        let numbers = |all: Vec<(u16, Vec<u8>)>| -> Vec<u64> {
+            (all.iter())
+                .map(|(kind, words)| {
+                    assert_eq!((*kind, long(words, 0)), (14, 7));
+                    long(words, 16)
+                })
+                .collect()
+        };
+        let first = numbers(messages(&player));
+        assert!(first.len() > 1 && first.len() < 100, "{}", first.len());
+        assert!(first.is_sorted_by(|one, next| one < next));
+        state.hear(&sound);
+        assert_eq!(numbers(messages(&player)), [101]); // and it still listens
     }
 
     #[test]

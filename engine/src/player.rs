@@ -179,6 +179,20 @@ fn seen(video: (u32, u32), screen: (u32, u32), look: &Look) -> (f32, f32) {
     (width / look.zoom, height / look.zoom)
 }
 
+/// Where on the picture the mouse is, if it is at this `place` of the screen. All from 0 to 1. Next to it there is none.
+pub fn on_picture(
+    place: (f32, f32),
+    picture: (u32, u32),
+    screen: (u32, u32),
+    look: &Look,
+) -> Option<(f32, f32)> {
+    let seen = seen(picture, screen, look);
+    let x = place.0 * seen.0 + look.x * (1.0 - seen.0);
+    let y = place.1 * seen.1 + look.y * (1.0 - seen.1);
+    let there = [x, y].iter().all(|at| (0.0..=1.0).contains(at));
+    there.then_some((if look.mirror { 1.0 - x } else { x }, y))
+}
+
 /// The size of the picture that gets blurred: all the pixels that can be seen for a gentle blur, a quarter of them in
 /// each direction for a strong one.
 fn blurred(video: (u32, u32), screen: (u32, u32), look: &Look) -> (u32, u32) {
@@ -1036,7 +1050,8 @@ fn wish(wallpaper: &Wallpaper, graphics: &Graphics, target: &Target) -> Wish {
     Wish {
         size: pixels(target.size, graphics),
         rate: rate(target.rate, graphics),
-        speed: wallpaper.look.speed,
+        look: wallpaper.look,
+        screen: Some(target.name.clone()),
         options: wallpaper.options.clone(),
     }
 }
@@ -1171,7 +1186,8 @@ pub fn photo(file: &Path, options: &BTreeMap<String, String>, to: &Path) -> Resu
     let wish = Wish {
         size: PHOTO,
         rate: 10,
-        speed: 1.0,
+        look: Look::default(),
+        screen: None,
         options: options.clone(),
     };
     let scene = Scene::new(file, wish)?;
@@ -1806,6 +1822,35 @@ mod tests {
             ..look
         };
         assert_eq!(seen(phone, screen, &near), (0.5, 0.5));
+    }
+
+    /// The same way as the shaders
+    #[test]
+    fn the_mouse_is_where_it_is_seen() {
+        let (screen, wide) = ((1920, 1080), (4000, 1000));
+        let fill = Look::default();
+        let at = |place, picture, look: &Look| on_picture(place, picture, screen, look);
+        assert_eq!(at((0.25, 0.75), screen, &fill), Some((0.25, 0.75)));
+        // Its sides are not seen: 4 to 1 on a screen of 16 to 9.
+        let (x, y) = at((0.0, 0.5), wide, &fill).unwrap();
+        assert!((x - 5.0 / 18.0).abs() < 1e-6 && y == 0.5, "{x}");
+        let left = Look { x: 0.0, ..fill };
+        assert_eq!(at((0.0, 0.5), wide, &left), Some((0.0, 0.5)));
+        // All of it, with black above and below
+        let fit = Fit::Whole;
+        let whole = Look { fit, ..fill };
+        assert_eq!(at((1.0, 0.5), wide, &whole), Some((1.0, 0.5)));
+        assert_eq!(at((1.0, 0.1), wide, &whole), None);
+        let (_, y) = at((1.0, 0.3), wide, &whole).unwrap();
+        assert!((y - 0.05).abs() < 1e-6, "{y}");
+        let zoom = 2.0;
+        let near = Look { zoom, ..fill };
+        assert_eq!(at((0.0, 1.0), screen, &near), Some((0.25, 0.75)));
+        let mirror = Look {
+            mirror: true,
+            ..near
+        };
+        assert_eq!(at((0.0, 1.0), screen, &mirror), Some((0.75, 0.75)));
     }
 
     #[test]

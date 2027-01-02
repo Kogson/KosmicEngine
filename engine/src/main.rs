@@ -7,11 +7,13 @@ mod colors;
 mod improve;
 mod job;
 mod loops;
+mod mouse;
 mod player;
 mod read;
 mod scene;
 mod screen;
 mod smooth;
+mod sound;
 mod talk;
 mod ways;
 
@@ -87,9 +89,10 @@ fn main() -> Result<()> {
         ["--loop", id, width, height] => loops::make(id, (width.parse()?, height.parse()?)),
         ["--film", gif, to] => player::film(Path::new(gif), Path::new(to)),
         ["--improve", id] => improve::make(id),
+        ["--hear"] => sound::record(),
         ["--play", files @ ..] if !files.is_empty() => play(files),
         _ => bail!(
-            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --read FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --improve ID | --play FILE...]"
+            "Usage: kosmicengine [--restore | --login | --picture FILE OUT.jpg | --still ID WIDTH HEIGHT | --seamless FILE | --read FILE | --film GIF OUT.webm | --loop ID WIDTH HEIGHT | --improve ID | --hear | --play FILE...]"
         ),
     }
 }
