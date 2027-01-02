@@ -1,12 +1,13 @@
 # KosmicEngine
 
-A free and open source wallpaper engine for the [COSMIC](https://system76.com/cosmic) desktop. Videos, gifs and pictures
-take turns behind your windows. It only changes the wallpaper: your theme, colors and bar stay as they are.
+A free and open source wallpaper engine for the [COSMIC](https://system76.com/cosmic) desktop. Videos, gifs, pictures and
+scenes take turns behind your windows. It only changes the wallpaper: your theme, colors and bar stay as they are.
 
 ![The window of KosmicEngine in front of a green and violet wallpaper, with four wallpapers and their options](pictures/window.png)
 
 - **Add** videos (mp4, webm, mkv, mov, avi), gifs and pictures.
-- **From Steam:** if you have Wallpaper Engine, its videos are only a click away, see below.
+- **From Steam:** if you have Wallpaper Engine, its videos and scenes are only a click away, see below. Scenes are drawn
+  live, move with your music and your mouse, and keep the options their makers gave them.
 - **Change every** 1 minute to 4 hours, right away with "Next now", or click the one you want. Drag them into the order
   you like, or switch on "Shuffle": then they come in random order, and all of them before one comes again.
 - **Enabled**: the switch below a wallpaper. Switched off, it stays in the list but is never shown. Click it to change its
@@ -29,7 +30,8 @@ take turns behind your windows. It only changes the wallpaper: your theme, color
 
 > [!NOTE]
 > This is an early version. It only works in COSMIC, and so far it has been tested on one PC (Pop!_OS 24.04 with Nvidia
-> graphics). It brings no wallpapers of its own, videos play without sound, and all screens show the same wallpaper.
+> graphics). It brings no wallpapers of its own, videos and scenes play without sound, and all screens show the same
+> wallpaper.
 
 If you have [Kosmic](https://github.com/Kogson/Kosmic), KosmicEngine is a page in its window and not an app of its own.
 
@@ -48,17 +50,34 @@ Everything goes into your home folder. Then open KosmicEngine from the launcher,
 you add are copied, so you can delete or move the originals.
 
 COSMIC on other systems, like Fedora or Arch, has not been tried. It needs GStreamer 1.24 or newer with the plugins gl,
-good, bad and libav.
+good, bad and libav, and for scenes also `bubblewrap` and `curl`.
 
 ### Wallpapers from Steam
 
 If you have [Wallpaper Engine](https://store.steampowered.com/app/431960) in Steam, there is "From Steam" next to the "+".
-It shows the videos you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its own look,
-shuffle, improved copies and the login screen.
+It shows the videos and scenes you subscribed to in the Workshop. "Add" one, and it has everything your own files have: its
+own look, shuffle and the login screen, which shows a photo of a scene.
 
 KosmicEngine needs no account for this. It only reads the folder that Steam downloads them to and changes nothing in there.
-On the same drive an added one takes no extra space, and it stays when you unsubscribe in Steam. Scenes and web wallpapers
-can't be shown yet, the page tells you how many of those you have.
+On the same drive an added one takes no extra space, and it stays when you unsubscribe in Steam. Web wallpapers can't be
+shown, the page tells you how many of those you have.
+
+**Scenes** are no videos, your graphics card draws them live:
+
+- They show as many pictures a second as your screen, or as the "Frame limit" allows.
+- The options of their makers, like the color of a clock or how much it rains, have a page of their own. You see every change
+  at once.
+- Some move with the music your PC plays, and some with the mouse. KosmicEngine listens only while such a scene is shown, and
+  keeps nothing.
+- They need a player. "Get it" on the page downloads the one of
+  [waywallen](https://github.com/waywallen/open-wallpaper-engine), always the same version and checked by its checksum: 55
+  MB, of which 40 MB stay. They also need Wallpaper Engine itself in Steam, because they share its files.
+- Everyone can upload a scene, so each one is locked in. It sees the graphics card, the libraries and fonts of your system,
+  its own two files and those that all scenes share, but not your files, the internet, your microphone or your windows.
+
+Not there yet: clicking on something in a scene, its own sound, putting your own pictures into it, and showing the song that
+is playing. Some makers use things that this player doesn't know, so now and then a detail is missing. A scene that does not
+start at all is not added, and the page tells you why.
 
 KosmicEngine has nothing to do with the makers of Steam and Wallpaper Engine. The wallpapers belong to those who made them.
 
@@ -134,6 +153,7 @@ The wallpapers you added stay in `~/.local/share/kosmicengine/wallpapers`, and y
 | `settings` | the page, as a library that Kosmic uses too, and the window around it |
 | `kosmicengine.service`, `kosmicengine.path` | start it, at login as soon as the desktop is there |
 | `login-screen.sh` | the wallpaper behind the login screen |
+| `scene-player.sh` | gets the player that draws scenes. It is a program of its own that runs locked in, and no part of KosmicEngine |
 | `install.sh`, `remove.sh`, `test-install.sh` | the installer, the way back, and the test for both with pretend build tools |
 | `pack.sh` | makes the ready-made download |
 
@@ -142,4 +162,5 @@ settings have to stay readable in both directions.
 
 ## License
 
-[GPL-3.0-only](LICENSE). KosmicEngine is not affiliated with System76.
+[GPL-3.0-only](LICENSE). KosmicEngine is not affiliated with System76. Scenes are drawn by the player of
+[waywallen](https://github.com/waywallen) (GPL-2.0), which is downloaded from there and only if you want it.
