@@ -5,7 +5,7 @@
 //! one scene, and a socket to talk with us. Its pictures stay on the graphics card all the way.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File},
     io::{self, Read},
     net::Shutdown,
@@ -28,7 +28,7 @@ use gst::{glib::WeakRef, prelude::*};
 use gst_allocators::prelude::*;
 use gst_app::AppSrc;
 use gst_video::{VideoFormat, VideoFrameFlags, VideoMeta};
-use kosmicengine::{scenes, steam};
+use kosmicengine::{options, scenes, steam};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Map, Value};
 
@@ -42,6 +42,10 @@ const KEPT: usize = 2;
 const LOG: usize = 4096;
 /// What the player calls the speed, in percent
 const SPEED: &str = "waywallen.playback_speed";
+/// Its other settings. Everything else that changes is an option of the scene.
+const THEIRS: [&str; 4] = ["fps", "volume", "enable_audio", "test_pattern"];
+/// So long a scene that rests draws after a change. Some of them react slowly.
+const MOMENT: Duration = Duration::from_secs(1);
 
 /// How someone wants to see it
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +93,10 @@ impl Scene {
         };
         Ok(Self {
             player,
-            state: Arc::new(Mutex::new(State::new(wish))),
+            state: Arc::new(Mutex::new(State::new(
+                wish,
+                file.with_file_name("project.json"),
+            ))),
             start: Mutex::new(Some((door, log))),
         })
     }
@@ -117,10 +124,32 @@ impl Scene {
         let state = self.state.clone();
         thread::spawn(move || {
             let Err(err) = listen(&state, door, &mut log);
-            for film in state.lock().unwrap().films() {
+            let mut state = state.lock().unwrap();
+            state.ended = true;
+            for film in state.films() {
                 gst::element_error!(film, gst::ResourceError::Read, ("{err:#}"));
             }
         });
+    }
+
+    /// It only hears about what is different.
+    pub fn change(&self, wish: Wish) {
+        self.state.lock().unwrap().change(wish);
+    }
+
+    /// Its last picture stays.
+    pub fn pause(&self, on: bool) {
+        self.state.lock().unwrap().pause(on);
+    }
+
+    /// Shows the last picture once more if it rests, for a film that fades.
+    pub fn again(&self) {
+        self.state.lock().unwrap().again();
+    }
+
+    /// Whether its player is gone. A film that came after that doesn't hear about it.
+    pub fn ended(&self) -> bool {
+        self.state.lock().unwrap().ended
     }
 
     /// How long ago its first picture came
@@ -140,8 +169,14 @@ impl Drop for Scene {
 /// What everyone who wants something from the player shares
 struct State {
     wish: Wish,
+    /// The file with its own options
+    project: PathBuf,
     /// Once it is there
     player: Option<UnixStream>,
+    paused: bool,
+    /// While it rests, it draws until then, so that a change can be seen.
+    until: Option<Instant>,
+    ended: bool,
     canvas: Option<Canvas>,
     /// Those that both know. If the first one doesn't work, it is the turn of the next one.
     formats: VecDeque<Format>,
@@ -155,16 +190,70 @@ struct State {
 }
 
 impl State {
-    fn new(wish: Wish) -> Self {
+    fn new(wish: Wish, project: PathBuf) -> Self {
         Self {
             wish,
+            project,
             player: None,
+            paused: false,
+            until: None,
+            ended: false,
             canvas: None,
             formats: VecDeque::new(),
             asked: 0,
             films: Vec::new(),
             picture: None,
             first: None,
+        }
+    }
+
+    fn change(&mut self, wish: Wish) {
+        let old = std::mem::replace(&mut self.wish, wish);
+        if self.player.is_none() {
+            return; // it hears everything with the first words
+        }
+        let own = |name: &str| {
+            let mut all = options::read(&self.project, &HashMap::new()).into_iter();
+            Some(all.find(|own| own.name == name)?.value)
+        };
+        let news = news(&old, &self.wish, own);
+        let news: Vec<_> = (news.iter())
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let other_size = old.size != self.wish.size;
+        if !news.is_empty() {
+            self.say(&Say::Change(&news));
+        }
+        if other_size {
+            self.ask();
+        }
+        if self.paused {
+            if other_size || !news.is_empty() {
+                self.play();
+            }
+        }
+        self.again(); // its film may have another look now
+    }
+
+    /// For a film that has to draw while the scene rests
+    fn again(&mut self) {
+        if let Some(picture) = self.picture.clone().filter(|_| self.paused) {
+            self.send(&picture);
+        }
+    }
+
+    fn pause(&mut self, on: bool) {
+        if std::mem::replace(&mut self.paused, on) != on {
+            self.until = None;
+            self.say(if on { &Say::Pause } else { &Say::Play });
+        }
+    }
+
+    /// If it rests, this is only for a moment.
+    fn play(&mut self) {
+        let until = self.paused.then(|| Instant::now() + MOMENT);
+        if std::mem::replace(&mut self.until, until).is_none() {
+            self.say(&Say::Play);
         }
     }
 
@@ -218,12 +307,20 @@ impl State {
 
     fn show(&mut self, picture: gst::Sample) {
         self.first.get_or_insert_with(Instant::now);
+        self.send(&picture);
+        self.picture = Some(picture);
+        if self.until.is_some_and(|until| until <= Instant::now()) {
+            self.until = None;
+            self.say(&Say::Pause);
+        }
+    }
+
+    fn send(&mut self, picture: &gst::Sample) {
         self.films.retain(|film| {
             let film = film.upgrade();
-            let _ = film.as_ref().map(|film| film.push_sample(&picture)); // it may end just now
+            let _ = film.as_ref().map(|film| film.push_sample(picture)); // it may end just now
             film.is_some()
         });
-        self.picture = Some(picture);
     }
 }
 
@@ -313,7 +410,7 @@ fn listen(state: &Mutex<State>, door: Door, log: &mut Log) -> Result<std::conver
                 let mut state = state.lock().unwrap();
                 state.canvas = Some(canvas);
                 state.ask();
-                state.say(&Say::Play);
+                state.play();
             }
             Said::Wants { revision, kinds } => {
                 let kinds = &kinds;
@@ -622,6 +719,30 @@ fn caps(format: Format, (width, height): (u32, u32)) -> gst::Caps {
         .build()
 }
 
+/// What the player has to hear about. An option that is gone gets its `own` value back.
+fn news(old: &Wish, new: &Wish, own: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut news = Vec::new();
+    if old.rate != new.rate {
+        news.push(("fps".into(), new.rate.to_string()));
+    }
+    if old.speed != new.speed {
+        news.push((SPEED.into(), percent(new.speed).to_string()));
+    }
+    let names: BTreeSet<_> = old.options.keys().chain(new.options.keys()).collect();
+    for name in names {
+        let now = new.options.get(name);
+        // shortcut: an option with the name of one of the player's settings only changes when the scene starts again.
+        let players = THEIRS.contains(&name.as_str()) || name.starts_with("waywallen.");
+        if !players
+            && now != old.options.get(name)
+            && let Some(value) = now.cloned().or_else(|| own(name))
+        {
+            news.push((name.clone(), value));
+        }
+    }
+    news
+}
+
 fn percent(speed: f32) -> u32 {
     ((speed * 100.0).round() as u32).clamp(10, 400)
 }
@@ -748,14 +869,8 @@ mod tests {
         let Some(place) = Place::new("ends", script) else {
             return;
         };
-        let wish = Wish {
-            size: (1920, 1080),
-            rate: 60,
-            speed: 1.0,
-            options: BTreeMap::new(),
-        };
         let [player, assets, file] = place.all();
-        let scene = Scene::start(&player, &assets, &file, wish).unwrap();
+        let scene = Scene::start(&player, &assets, &file, wish(&[])).unwrap();
         let (pipeline, film) = (gst::Pipeline::new(), scene.feed());
         let sink = gst::ElementFactory::make("fakesink").build().unwrap();
         pipeline.add_many([film.upcast_ref(), &sink]).unwrap();
@@ -773,6 +888,157 @@ mod tests {
         let why = "The scene's player ended: no such scene";
         assert_eq!(err.error().to_string(), why);
         assert!(scene.running().is_none());
+    }
+
+    fn wish(options: &[(&str, &str)]) -> Wish {
+        let text = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+        Wish {
+            size: (1920, 1080),
+            rate: 60,
+            speed: 1.0,
+            options: options.iter().map(text).collect(),
+        }
+    }
+
+    #[test]
+    fn only_what_is_different_is_said() {
+        let old = wish(&[("rain", "1"), ("color", "1 0 0")]);
+        let none = |_: &str| panic!("nothing went back to normal");
+        assert!(news(&old, &old, none).is_empty());
+        let size = (2560, 1440); // it is asked for in another way
+        assert!(
+            news(
+                &old,
+                &Wish {
+                    size,
+                    ..old.clone()
+                },
+                none
+            )
+            .is_empty()
+        );
+        let new = Wish {
+            rate: 30,
+            speed: 1.5,
+            ..wish(&[("rain", "1"), ("color", "0 1 0"), ("snow", "0")])
+        };
+        let text = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let said = [
+            text("fps", "30"),
+            text("waywallen.playback_speed", "150"),
+            text("color", "0 1 0"),
+            text("snow", "0"),
+        ];
+        assert_eq!(news(&old, &new, none), said);
+    }
+
+    #[test]
+    fn back_to_normal_is_said_too() {
+        let own = |name: &str| (name == "rain").then(|| "0.5".to_string());
+        let (old, new) = (wish(&[("rain", "1"), ("gone", "1")]), wish(&[]));
+        let said = [("rain".to_string(), "0.5".to_string())];
+        assert_eq!(news(&old, &new, own), said);
+    }
+
+    /// The player would take these for settings of its own.
+    #[test]
+    fn a_scene_can_not_change_the_player() {
+        let names = [
+            "volume",
+            "fps",
+            "enable_audio",
+            "test_pattern",
+            "waywallen.x",
+        ];
+        let new = wish(&names.map(|name| (name, "1")));
+        assert!(news(&wish(&[]), &new, |_| None).is_empty());
+    }
+
+    /// The kinds of all messages so far
+    fn heard(mut from: &UnixStream) -> Vec<u16> {
+        from.set_nonblocking(true).unwrap();
+        let (mut all, mut kinds) = (Vec::new(), Vec::new());
+        let _ = from.read_to_end(&mut all);
+        let mut rest = &all[..];
+        while let [a, b, c, d, ..] = *rest {
+            kinds.push(u16::from_le_bytes([a, b]));
+            rest = &rest[usize::from(u16::from_le_bytes([c, d]))..];
+        }
+        kinds
+    }
+
+    #[test]
+    fn a_change_is_drawn_while_it_rests() {
+        const NOTHING: [u16; 0] = [];
+        const INIT: u16 = 1;
+        const CHANGE: u16 = 2;
+        const PLAY: u16 = 3;
+        const PAUSE: u16 = 4;
+        const SIZE: u16 = 17;
+        gst::init().unwrap();
+        let picture = || gst::Sample::builder().build();
+        let (ours, player) = UnixStream::pair().unwrap();
+        let mut state = State::new(wish(&[]), PathBuf::new());
+        state.change(wish(&[("rain", "1")])); // before it is there
+        state.greet(ours);
+        assert_eq!(heard(&player), [INIT]);
+        state.formats.push_back(Format {
+            fourcc: 1,
+            modifier: 0,
+            planes: 1,
+        });
+        state.canvas = Some(Canvas {
+            revision: 1,
+            size: (1920, 1080),
+            most: (3840, 2160),
+        });
+        state.ask();
+        state.pause(false);
+        assert_eq!(heard(&player), [SIZE]); // it plays already
+        state.show(picture());
+
+        state.pause(true);
+        assert_eq!(heard(&player), [PAUSE]);
+        state.pause(true);
+        state.change(wish(&[("rain", "1")]));
+        assert_eq!(heard(&player), NOTHING);
+
+        state.change(wish(&[("rain", "0")]));
+        state.change(wish(&[("rain", "1")]));
+        assert_eq!(heard(&player), [CHANGE, PLAY, CHANGE]);
+        state.show(picture());
+        assert_eq!(heard(&player), NOTHING); // not for long enough
+        state.until = Some(Instant::now());
+        state.show(picture());
+        state.show(picture());
+        assert_eq!(heard(&player), [PAUSE]);
+
+        let size = (1280, 720);
+        state.change(Wish {
+            size,
+            ..wish(&[("rain", "1")])
+        });
+        assert_eq!(heard(&player), [SIZE, PLAY]);
+        state.pause(false);
+        state.show(picture());
+        assert_eq!(heard(&player), [PLAY]);
+    }
+
+    /// It fades, or has another look.
+    #[test]
+    fn a_film_can_draw_while_its_scene_rests() {
+        gst::init().unwrap();
+        let film = AppSrc::builder().build();
+        let picture = gst::Sample::builder().buffer(&gst::Buffer::new()).build();
+        let mut state = State::new(wish(&[]), PathBuf::new());
+        state.films.push(film.downgrade());
+        state.again(); // there is none yet
+        state.show(picture);
+        state.again(); // the next one comes by itself
+        assert_eq!(film.current_level_buffers(), 1);
+        state.pause(true);
+        state.again();
+        assert_eq!(film.current_level_buffers(), 2);
     }
 
     #[test]

@@ -293,6 +293,7 @@ impl Screen {
         let targets = sheets.filter_map(|sheet| {
             let mode = self.state.outputs.info(&sheet.output);
             let mode = mode.and_then(|info| info.modes.into_iter().find(|mode| mode.current));
+            let mode = mode.filter(|mode| mode.refresh_rate > 0); // some have none
             Some(Target {
                 surface: sheet.layer.wl_surface().clone(),
                 size: sheet.pixels,

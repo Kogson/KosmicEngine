@@ -714,19 +714,23 @@ pub struct Player {
     /// A picture only moves while it fades.
     still: bool,
     failed: Arc<AtomicBool>,
-    /// What draws the pictures if it is a scene. It ends after the films.
-    scene: Option<Scene>,
-    /// Until a scene can be seen
+    /// Only for a scene. It ends after the films.
+    live: Option<Live>,
+}
+
+/// What a scene has that a video doesn't
+struct Live {
+    scene: Arc<Scene>,
+    target: Target,
+    /// Until it can be seen
     coming: Option<Coming>,
 }
 
-/// What a scene that starts still needs
 struct Coming {
     since: Instant,
-    target: Target,
-    bell: UnixStream,
     /// How long it opens
     intro: Duration,
+    bell: UnixStream,
 }
 
 /// So long a scene may take for its first picture. The slowest one of 16 took 2.4 seconds.
@@ -747,7 +751,7 @@ impl Player {
         bell: UnixStream,
     ) -> Result<Self> {
         if wallpaper.is_scene() {
-            return Self::scene(wallpaper, graphics, target, display, bell);
+            return Self::scene(wallpaper, graphics, from, target, display, bell);
         }
         let mut wallpaper = wallpaper.clone();
         if let Some((file, _)) = copy {
@@ -803,8 +807,7 @@ impl Player {
             turns: Arc::new(Mutex::new(turns)),
             still: !wallpaper.moving,
             failed: Arc::new(AtomicBool::new(false)),
-            scene: None,
-            coming: None,
+            live: None,
         };
         for (which, film) in player.films.iter_mut().enumerate() {
             film.length = pair.then_some(length);
@@ -828,21 +831,35 @@ impl Player {
         Ok(player)
     }
 
+    /// The scene of an old player goes on, so only the film is new.
     fn scene(
         wallpaper: &Wallpaper,
         graphics: &Graphics,
+        from: Begin,
         target: &Target,
         display: &GLDisplayWayland,
         bell: UnixStream,
     ) -> Result<Self> {
-        let scene = Scene::new(
-            Path::new(&wallpaper.file),
-            wish(wallpaper, graphics, target),
-        )?;
+        let wish = wish(wallpaper, graphics, target);
+        let scene = match from {
+            Begin::Old(Self {
+                live: Some(live), ..
+            }) => {
+                live.scene.change(wish);
+                live.scene.clone()
+            }
+            _ => Arc::new(Scene::new(Path::new(&wallpaper.file), wish)?),
+        };
         let film = Film::begin(&scene, wallpaper, graphics, target, display)?;
+        // It doesn't take turns, and when the scene rests its film goes on, so a new look can be seen.
         let turns = Turns {
             paused: false,
             films: Vec::new(),
+        };
+        let coming = Coming {
+            since: Instant::now(),
+            intro: Duration::from_secs_f32(wallpaper.intro / wallpaper.look.speed),
+            bell,
         };
         Ok(Self {
             films: vec![film],
@@ -851,19 +868,20 @@ impl Player {
             turns: Arc::new(Mutex::new(turns)),
             still: false,
             failed: Arc::new(AtomicBool::new(false)),
-            scene: Some(scene),
-            coming: Some(Coming {
-                since: Instant::now(),
+            live: Some(Live {
+                scene,
                 target: target.clone(),
-                bell,
-                intro: Duration::from_secs_f32(wallpaper.intro / wallpaper.look.speed),
+                coming: Some(coming),
             }),
         })
     }
 
     /// Whether it can be seen now. If not, this tells when to ask again. Only scenes need that.
     pub fn ready(&mut self) -> Result<Option<Duration>> {
-        let (Some(scene), Some(coming)) = (&self.scene, &self.coming) else {
+        let Some(live) = &mut self.live else {
+            return Ok(None);
+        };
+        let Some(coming) = &live.coming else {
             return Ok(None);
         };
         let film = &mut self.films[0];
@@ -872,18 +890,19 @@ impl Player {
                 ensure!(coming.since.elapsed() < PATIENCE, "It does not start");
                 return Ok(Some(LOOK_AGAIN));
             }
-            film.appear(&coming.target)?;
+            film.appear(&live.target)?;
             let bell = coming.bell.try_clone()?;
             film.keep_going(0, self.turns.clone(), self.failed.clone(), bell)?;
             film.pipeline.set_state(gst::State::Playing)?;
         }
-        ensure!(!self.failed(), "It ended again at once");
-        let left = (coming.intro).saturating_sub(scene.running().unwrap_or_default());
-        if !left.is_zero() {
-            return Ok(Some(left));
+        let ended = live.scene.ended() || self.failed.load(Ordering::Relaxed);
+        ensure!(!ended, "It ended again at once");
+        let running = live.scene.running().unwrap_or_default();
+        let left = coming.intro.saturating_sub(running);
+        if left.is_zero() {
+            live.coming = None;
         }
-        self.coming = None;
-        Ok(None)
+        Ok(live.coming.is_some().then_some(left))
     }
 
     pub fn failed(&self) -> bool {
@@ -891,6 +910,9 @@ impl Player {
     }
 
     pub fn pause(&self, on: bool) {
+        if let Some(live) = &self.live {
+            live.scene.pause(on);
+        }
         self.turns.lock().unwrap().pause(on);
     }
 
@@ -900,6 +922,9 @@ impl Player {
             let mut paint = film.paint.lock().unwrap();
             paint.fade = visible;
             paint.set();
+        }
+        if let Some(live) = &self.live {
+            live.scene.again();
         }
     }
 
@@ -913,8 +938,10 @@ impl Player {
     }
 
     /// Changes what can change while it plays. For the rest, see [`Player::fits`].
-    pub fn change(&self, look: &Look, graphics: &Graphics) {
-        for (film, runs) in self.films.iter().zip(self.running()) {
+    pub fn change(&self, wallpaper: &Wallpaper, graphics: &Graphics) {
+        let look = &wallpaper.look;
+        let runs = self.running();
+        for (which, film) in self.films.iter().enumerate() {
             if let Some((limit, smooth)) = &film.pace {
                 limit.set_property("max-rate", in_video(most(graphics), look.speed));
                 smooth.limit(most(graphics));
@@ -926,10 +953,13 @@ impl Player {
             paint.set();
             drop(paint);
             // One that stands still only draws again when it is sent somewhere. One that waits for its turn can't be seen.
-            let stands = runs && film.pipeline.current_state() != gst::State::Playing;
-            if faster || (other && stands) {
+            let stands = || film.pipeline.current_state() != gst::State::Playing;
+            if self.live.is_none() && (faster || (other && runs[which] && stands())) {
                 let _ = film.go_to(gst::SeekFlags::empty(), film.position());
             }
+        }
+        if let Some(live) = &self.live {
+            (live.scene).change(wish(wallpaper, graphics, &live.target));
         }
     }
 
@@ -1000,19 +1030,19 @@ fn most(graphics: &Graphics) -> i32 {
     }
 }
 
-/// The slowest screen that a scene is drawn for, and the slowest limit
-const LEAST_FPS: u32 = 5;
-
 /// How a scene has to be drawn for this screen
 fn wish(wallpaper: &Wallpaper, graphics: &Graphics, target: &Target) -> Wish {
     Wish {
         size: pixels(target.size, graphics),
-        rate: (target.rate.round() as u32)
-            .min(most(graphics) as u32)
-            .max(LEAST_FPS),
+        rate: rate(target.rate, graphics),
         speed: wallpaper.look.speed,
         options: wallpaper.options.clone(),
     }
+}
+
+/// More pictures than the screen shows would be for nothing.
+fn rate(screen: f32, graphics: &Graphics) -> u32 {
+    (screen.round() as u32).min(most(graphics) as u32)
 }
 
 /// How many of them someone wants to have drawn
@@ -1535,7 +1565,9 @@ fn fill(
     sink.set_property("force-aspect-ratio", false); // the shader fits it already
     chain.push(sink.clone());
     if let Some(scene) = scene {
-        sink.set_property("sync", false); // every picture is new
+        // Every picture is drawn as soon as it comes, also the same one once more.
+        sink.set_property("sync", false);
+        sink.set_property("qos", false);
         chain.insert(0, scene.feed().upcast());
     } else if wallpaper.moving && !graphics.processor {
         chain.splice(0..0, ahead(display)?);
@@ -1803,6 +1835,17 @@ mod tests {
         assert_eq!(loop_fade(&look(3.0, 1.0), 6.0), 1.5);
         let parts = [0.0, 0.5, 1.0, 5.0, 9.5, 10.0, 10.1].map(|place| part(place, 10.0, 1.0));
         assert_eq!(parts, [0.0, 0.5, 1.0, 1.0, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_scene_is_as_fast_as_its_screen() {
+        let limit = |fps| Graphics {
+            fps,
+            ..Graphics::default()
+        };
+        assert_eq!(rate(179.999, &limit(Graphics::MOST_FPS)), 180); // no limit
+        assert_eq!(rate(59.94, &limit(90)), 60);
+        assert_eq!(rate(143.9, &limit(30)), 30);
     }
 
     #[test]

@@ -201,11 +201,11 @@ impl Stage {
         })
     }
 
-    /// `from` gets the old players.
+    /// `from` gets the old player of each screen.
     fn start(
         &mut self,
         wallpaper: &Wallpaper,
-        from: impl Fn(&[Player]) -> Begin,
+        from: impl Fn(Option<&Player>) -> Begin,
     ) -> Result<Vec<Player>> {
         player::decode_with(self.graphics.processor, &mut self.ranks);
         self.screen.show(true)?;
@@ -220,16 +220,16 @@ impl Stage {
     fn open(
         &self,
         wallpaper: &Wallpaper,
-        from: &dyn Fn(&[Player]) -> Begin,
+        from: &dyn Fn(Option<&Player>) -> Begin,
     ) -> Result<Vec<Player>> {
-        (self.screen.surfaces()?.iter())
-            .map(|target| {
+        (self.screen.surfaces()?.iter().enumerate())
+            .map(|(which, target)| {
                 let ringer = self.ringer.try_clone()?;
                 Player::start(
                     wallpaper,
                     self.copy.as_ref(),
                     &self.graphics,
-                    from(&self.players),
+                    from(self.players.get(which)),
                     target,
                     &self.display,
                     ringer,
@@ -711,7 +711,7 @@ fn show(
         && !stage.outdated(wallpaper)
     {
         for player in &stage.players {
-            player.change(&wallpaper.look, &graphics);
+            player.change(wallpaper, &graphics);
         }
         return Ok(());
     }
@@ -722,11 +722,15 @@ fn show(
     let there = now.is_none() && background.is_there(&cosmic());
     // First the video: if it does not play, the desktop stays as it is.
     let new = if wallpaper.needs_player() {
-        stage.start(wallpaper, |players| match same.and(players.first()) {
+        let mut new = stage.start(wallpaper, |old| match same.and(old) {
             _ if there => Begin::Picture,
             Some(old) => Begin::Old(old),
             None => Begin::Start,
-        })?
+        })?;
+        while let Some(time) = ready(&mut new)? {
+            stage.rang |= stage.screen.wait(&stage.bell, Some(time))?;
+        }
+        new
     } else {
         Vec::new()
     };
